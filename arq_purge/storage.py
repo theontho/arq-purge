@@ -261,9 +261,9 @@ def list_directory(
     return directories, files
 
 
-def regular_file_sizes(
+def regular_file_stats(
     path: Path, *, allow_managed_source: bool = False
-) -> Iterator[tuple[Path, int]]:
+) -> Iterator[tuple[Path, os.stat_result]]:
     pending = [path]
     while pending:
         current = pending.pop()
@@ -272,7 +272,7 @@ def regular_file_sizes(
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(current / name)
                 else:
-                    yield current / name, info.st_size
+                    yield current / name, info
 
 
 def file_version(info: os.stat_result) -> tuple[int, ...]:

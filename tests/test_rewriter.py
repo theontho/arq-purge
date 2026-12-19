@@ -1058,6 +1058,7 @@ def test_dropped_historical_roots_and_unknown_totals(tmp_path: Path) -> None:
     assert unknown.snapshots == 1
     assert unknown.max_item_size is unknown.first_snapshot is None
     assert result.manifest.folders[0].logical_bytes_before is None
+    assert dict(result.manifest.pack_migration.move_reason_counts) == {"unsupported_record": 3}
     assert any(
         "Source pack histogram incomplete (diagnostic only)" in w for w in result.manifest.warnings
     )

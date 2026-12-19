@@ -112,6 +112,61 @@ def test_max_unused_percent(tmp_path: Path, gap: int, threshold: int, *, keep: b
         ).passed
 
 
+@pytest.mark.parametrize("gap", [0, 10])
+def test_snapshot_hardlinks_outside_plan_keep_independent_copies(tmp_path: Path, gap: int) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    _with_gap(source, gap)
+    packs = list(source.rglob("*.pack"))
+    for sibling in ("first", "second"):
+        shutil.copytree(source, tmp_path / sibling, copy_function=os.link)
+    assert all(pack.stat().st_nlink == 3 for pack in packs)
+    dry = rewrite_backup_set(source, "plan", RULES, options=RewriteOptions(read_data=False))
+    applied = rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY)
+    for result in (dry, applied):
+        stats = result.pack_migration
+        assert stats.kept_packs == len(packs) == 2
+        assert stats.kept_pack_bytes == sum(pack.stat().st_size for pack in packs)
+        assert stats.kept_dead_bytes == gap
+        assert not stats.move_reason_counts
+    for pack in packs:
+        copy = out / pack.relative_to(source)
+        assert copy.read_bytes() == pack.read_bytes()
+        assert not copy.samefile(pack)
+        assert pack.stat().st_nlink == 3
+    assert verify_backup_set(
+        out, "plan", source_root=source, rules=RULES, strict_storage=True
+    ).passed
+
+
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize("budget", [None, 5])
+def test_in_plan_hardlink_to_removed_only_object_repacked(
+    tmp_path: Path, budget: int | None, *, packed: bool
+) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    keep = SyntheticFileSpec(b"shared", compression=0)
+    removed = replace(keep, storage="largeblobpack" if packed else "standardobjects")
+    root = SyntheticDirSpec((("keep", keep), ("remove", removed)))
+    build_synthetic_backup(
+        source, SyntheticBackupSpec((_folder(root),), plan_uuid="plan", is_encrypted=False)
+    )
+    (pack,) = (source / "plan/blobpacks").rglob("*.pack")
+    namespace = "largeblobpacks" if packed else "standardobjects"
+    (alias,) = (source / "plan" / namespace).glob("*/*")
+    alias.unlink()
+    alias.hardlink_to(pack)
+    options = replace(APPLY, pack_config=PackConfig(max_unused_total=budget))
+    result = rewrite_backup_set(source, "plan", RULES, output_root=out, options=options)
+    stats = result.pack_migration
+    assert not stats.kept_packs
+    assert not (out / pack.relative_to(source)).exists()
+    reasons = {"inode_alias": 1, "tree_changed": 1}
+    if packed:
+        reasons["removed_only"] = 1
+    assert dict(stats.move_reason_counts) == reasons
+    assert PurgeManifest.from_json_str(result.to_json_str()) == result
+
+
 def test_strict_storage_requires_original_gaps_and_bytes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -229,7 +284,10 @@ def test_rule_removed_reference_forces_repack(tmp_path: Path, descriptor: str) -
     assert result.pack_migration.migrated_packed_bytes == 90
     assert not (out / pack).exists()
     assert result.folders[0].files_removed == 1
+    if descriptor == "alias":
+        assert dict(result.pack_migration.move_reason_counts) == {"alias": 1, "tree_changed": 1}
     if descriptor == "double-slash":
+        assert dict(result.pack_migration.move_reason_counts) == {"invalid_removed_path": 2}
         assert any(
             "Source pack histogram incomplete (diagnostic only)" in w for w in result.warnings
         )
@@ -304,6 +362,8 @@ def test_threshold_move_invalidates_both_ancestor_tree_packs(
         source, "plan", RULES, output_root=out, options=replace(APPLY, pack_config=config)
     )
     assert result.pack_migration.kept_packs == 0
+    reason = "budget" if config.max_unused_total is not None else "over_threshold"
+    assert dict(result.pack_migration.move_reason_counts) == {reason: 1, "dependency": 2}
     assert result.pack_migration.output_trees_written == 2
     assert result.pack_migration.migrated_packed_bytes == 90
 
@@ -403,22 +463,27 @@ def test_copy_file_range_partial_fallback(tmp_path: Path, monkeypatch: pytest.Mo
     assert stats.buffered_copy_bytes == stats.kept_pack_bytes - 10
 
 
+@pytest.mark.parametrize("outside_link", [True, False])
 def test_kept_pack_mutation_blocks_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, outside_link: bool
 ) -> None:
     source, out = tmp_path / "source", tmp_path / "out"
-    pack = _with_gap(source)
+    pack = source / _with_gap(source)
+    if outside_link:
+        link = tmp_path / "snapshot"
+        link.hardlink_to(pack)
+        pack = link
     copy = blobs._copy_pack
 
     def mutate(src: BinaryIO, dest: BinaryIO, size: int) -> int:
         count = copy(src, dest, size)
-        (source / pack).write_bytes(b"changed")
+        pack.write_bytes(b"changed")
         return count
 
     monkeypatch.setattr(blobs, "_copy_pack", mutate)
     with pytest.raises(ArqSafetyError, match="changed"):
         rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY)
-    assert list(tmp_path.iterdir()) == [source]
+    assert set(tmp_path.iterdir()) == ({source, pack} if outside_link else {source})
 
 
 def test_partial_repack_benchmark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -505,6 +570,10 @@ def test_interleaved_budget_benchmark(tmp_path: Path) -> None:
     dry = rewrite_backup_set(source, "plan", rules)
     histogram = dry.pack_migration.dead_fraction_histogram
     assert dry.pack_migration.packs_with_removals == 5
+    assert dict(dry.pack_migration.move_reason_counts) == {
+        "touched_by_removal": 5,
+        "tree_changed": 1,
+    }
     assert sum(b.stored_bytes for b in histogram) == dry.source_stored_bytes
     assert [(b.through_percent, b.packs, b.dead_bytes) for b in histogram] == [
         (0, 1, 0),
@@ -587,6 +656,7 @@ def test_total_cli_requires_source_proof(
         assert main(["rewrite", *args, "--max-unused-total", bad]) == 2
     assert main(["rewrite", *args, *limit]) == 0
     summary = capsys.readouterr()
+    assert "Moved packs (tree_changed): 1" in summary.out
     assert "packs with removals: 1" in summary.out
     assert "through 5%: packs=1 stored_bytes=100000 dead_bytes=5000" in summary.out
     assert "Warning: Removed data retained" in summary.err

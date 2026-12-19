@@ -49,6 +49,7 @@ class PackDiagnostics:
     packs_with_removals: int = 0
     histogram: list[PackBucket] = field(default_factory=list)
     complete: bool = False
+    move_reasons: dict[str, str] = field(default_factory=dict)
 
     def collect(self, packs: dict[str, KeptPack], removed: dict[str, set[BlobLoc]]) -> None:
         counts: Counter[int] = Counter()
@@ -98,6 +99,29 @@ def removed_bytes(name: str, pack: KeptPack, removed: set[BlobLoc]) -> int:
     return total
 
 
+def _aliased_packs(reader: ObjectReader) -> set[str]:
+    """Require exactly one in-plan object name for each multiply linked pack."""
+    if not reader.multilinked:
+        return set()
+    from .verify import object_file_stats
+
+    # Snapshot copies can share inodes outside this plan. Check every object here,
+    # including removed-only and unpacked files that the reader never opens.
+    identities = {name: reader.pack_version(name)[:2] for name in reader.multilinked}
+    counts = dict.fromkeys(identities.values(), 0)
+    matched: set[str] = set()
+    for path, info in object_file_stats(
+        reader.root / reader.plan, reader.unpacked_dirs, allow_managed_source=reader.allow_managed
+    ):
+        identity = (info.st_dev, info.st_ino)
+        if identity in counts:
+            counts[identity] += 1
+            name = "/" + path.relative_to(reader.root).as_posix()
+            if identities.get(name) == identity:
+                matched.add(name)
+    return {name for name, key in identities.items() if name not in matched or counts[key] != 1}
+
+
 def plan_packs(
     reader: ObjectReader,
     inventory: Inventory,
@@ -114,9 +138,11 @@ def plan_packs(
     """
     if any(folder.unsupported for folder in inventory.folders):
         # We cannot prove which packs were referenced by an opaque dropped record.
+        if diagnostics is not None:
+            diagnostics.move_reasons = dict.fromkeys(diagnostics.sizes, "unsupported_record")
         return {}
     parents: dict[str, set[str]] = defaultdict(set)
-    moved: set[str] = set()
+    moved: dict[str, str] = {}
     removed: dict[str, set[BlobLoc]] = defaultdict(set)
     live_packs: set[str] = set()
     removed_trees: dict[str, set[tuple[int, int]]] = defaultdict(set)
@@ -155,7 +181,7 @@ def plan_packs(
                 if loc is tree and config.max_unused_total is not None:
                     trees.add(identity)
                 if max(loc.offset, loc.length) > limit:
-                    moved.add(name)
+                    moved[name] = "restore_limit"
             if parent is not None and parent != name:
                 parents[name].add(parent)
         if tree is None:
@@ -175,7 +201,7 @@ def plan_packs(
                 is not None
             )
             if drop and not dropping:
-                moved.add(owner)
+                moved.setdefault(owner, "tree_changed")
             if not visit(child, child_path, owner, drop):
                 return False
         return True
@@ -189,6 +215,10 @@ def plan_packs(
                 rules.should_drop_folder(folder.uuid),
             ):
                 # We cannot identify which packs an invalid removed path might alias.
+                if diagnostics is not None:
+                    diagnostics.move_reasons = dict.fromkeys(
+                        diagnostics.sizes, "invalid_removed_path"
+                    )
                 return {}
     reader.validate_ranges()
     aliases: dict[str, set[str]] = defaultdict(set)
@@ -198,6 +228,7 @@ def plan_packs(
         key_name = storage_name_key(name)
         if key_name in aliases:
             aliases[key_name].add(name)
+    aliased = _aliased_packs(reader)
     candidates: dict[str, KeptPack] = {}
     tree_bytes: Counter[str] = Counter()
     for key in trees:
@@ -216,14 +247,18 @@ def plan_packs(
         live_bytes += used
         pack = KeptPack(size, dead, ranges)
         touched = aliases.get(storage_name_key(name))
-        if (
-            name not in live_packs
-            or not name.endswith(".pack")
-            or name in reader.multilinked
-            or dead * 100 > size * config.max_unused_percent
-            or (touched and (config.max_unused_total is None or touched != {name}))
-        ):
-            moved.add(name)
+        if name not in live_packs:
+            moved[name] = "removed_only"
+        elif not name.endswith(".pack"):
+            moved[name] = "unsupported_name"
+        elif name in aliased:
+            moved[name] = "inode_alias"
+        elif touched and touched != {name}:
+            moved[name] = "alias"
+        elif dead * 100 > size * config.max_unused_percent:
+            moved[name] = "over_threshold"
+        elif touched and config.max_unused_total is None:
+            moved[name] = "touched_by_removal"
         elif touched:
             shared = frozenset(
                 loc
@@ -235,7 +270,7 @@ def plan_packs(
             try:
                 count = removed_bytes(name, pack, removed[name])
             except ArqSafetyError:
-                moved.add(name)
+                moved[name] = "unsafe_removed_range"
             else:
                 pack = KeptPack(size, dead, ranges, count, shared)
         candidates[name] = pack
@@ -256,7 +291,7 @@ def plan_packs(
                 live_bytes -= tree_bytes[name]
             for parent in parents.get(name, ()):
                 if parent not in moved:
-                    moved.add(parent)
+                    moved[parent] = "dependency"
                     pending.append(parent)
 
     invalidate(list(moved))
@@ -269,6 +304,12 @@ def plan_packs(
             if unused * 100 <= (live_bytes + unused) * budget:
                 break
             if name not in moved:
-                moved.add(name)
+                moved[name] = "budget"
                 invalidate([name])
+    if diagnostics is not None:
+        # Report only pack files, not standalone tree owners in the dependency graph.
+        diagnostics.move_reasons = {name: moved[name] for name in reader.ranges if name in moved}
+        for name in removed.keys() - reader.ranges.keys():
+            if name in diagnostics.sizes:
+                diagnostics.move_reasons[name] = "removed_only"
     return candidates

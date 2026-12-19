@@ -47,6 +47,7 @@ from .report import (
 )
 from .rules import CompiledRule, LogicalPath, PathIds, RuleSet
 from .storage import (
+    PACK_NAMESPACES,
     cleanup_staging_dir,
     create_private_staging_dir,
     prepare_group_readable_staging,
@@ -62,7 +63,7 @@ from .verify import (
     assert_verified,
     check_dropped_folder_metadata,
     filter_errors,
-    object_file_sizes,
+    object_file_stats,
     read_inventory,
     validate_decoded_size,
     validate_root_version,
@@ -669,14 +670,14 @@ def rewrite_backup_set_detailed(
     _preflight(inventory, rules)
     diagnostics = PackDiagnostics({})
     source_stored_bytes = 0
-    for path, size in object_file_sizes(
+    for path, info in object_file_stats(
         source_root / plan_uuid,
         inventory.additional_unpacked_dirs,
         allow_managed_source=options.allow_managed_source,
     ):
-        source_stored_bytes += size
-        if path.name.endswith(".pack"):
-            diagnostics.sizes["/" + path.relative_to(source_root).as_posix()] = size
+        source_stored_bytes += info.st_size
+        if path.relative_to(source_root).parts[1] in PACK_NAMESPACES:
+            diagnostics.sizes["/" + path.relative_to(source_root).as_posix()] = info.st_size
     staging = None
     if not options.dry_run:
         assert output_root is not None
@@ -742,6 +743,7 @@ def rewrite_backup_set_detailed(
         stats = replace(
             blobs.stats(),
             packs_with_removals=diagnostics.packs_with_removals,
+            move_reason_counts=tuple(sorted(Counter(diagnostics.move_reasons.values()).items())),
             dead_fraction_histogram=tuple(diagnostics.histogram),
         )
         if not diagnostics.complete:

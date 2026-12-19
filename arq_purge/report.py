@@ -215,6 +215,7 @@ class PackMigrationReport:
     kept_removed_bytes: int = 0
     packs_with_removals: int = 0
     dead_fraction_histogram: tuple[PackBucket, ...] = ()
+    move_reason_counts: tuple[tuple[str, int], ...] = ()
 
     def to_json_object(self) -> JsonObject:
         return {
@@ -233,6 +234,7 @@ class PackMigrationReport:
             "max_unused_total": self.max_unused_total,
             "kept_removed_bytes": self.kept_removed_bytes,
             "packs_with_removals": self.packs_with_removals,
+            "move_reason_counts": dict(self.move_reason_counts),
             "dead_fraction_histogram": [b.to_json_object() for b in self.dead_fraction_histogram],
             "kept_packs": self.kept_packs,
             "kept_pack_bytes": self.kept_pack_bytes,
@@ -286,6 +288,12 @@ class PackMigrationReport:
             if obj.get("max_unused_total") is None
             else require_uint(obj["max_unused_total"]),
             kept_removed_bytes=require_uint(obj.get("kept_removed_bytes", 0)),
+            move_reason_counts=tuple(
+                (reason, require_uint(count))
+                for reason, count in sorted(
+                    require_object(obj.get("move_reason_counts", {})).items()
+                )
+            ),
             packs_with_removals=require_uint(obj.get("packs_with_removals", 0)),
             dead_fraction_histogram=tuple(
                 PackBucket.from_json_object(require_object(b))

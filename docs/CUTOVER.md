@@ -124,6 +124,21 @@ range used by a retained path counts as live here even if it will move. A pack
 used only by removed nodes is entirely dead and discarded. `packs_with_removals`
 counts packs touched by removed nodes, including shared ranges.
 
+`pack_migration.move_reason_counts` and the dry-run summary give one primary
+reason per referenced pack not kept, including discarded `removed_only` packs.
+For example, `over_threshold` takes precedence over `touched_by_removal`;
+`budget` is a direct eviction under the total cap. Even a 0%-dead pack can
+be touched by a removal through a shared range, contain a tree that must
+change (`tree_changed`), or refer to another pack that moves (`dependency`).
+If an unsupported record or invalid removed path prevents planning, the
+reason applies to the entire pack inventory instead.
+
+Snapshot-style copies can leave source packs hardlinked to files outside the
+plan. This alone does not prevent reuse. For multiply linked packs, the
+planner checks every object name in the plan, including unpacked and
+removed-only objects. It re-packs if it cannot establish a unique name for
+the inode (`inode_alias`). Keep the source and all its links quiescent.
+
 Strict verification rejects orphans and new gaps. To accept any gap it needs
 `--source-root SNAP` and the reviewed rules: the same source pack must be
 eligible, have the same live ranges, and match byte for byte. `verify

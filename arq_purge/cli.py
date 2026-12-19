@@ -507,6 +507,8 @@ def _print_manifest(manifest: PurgeManifest, *, as_json: bool) -> None:
         f"reused trees: {pm.reused_trees}"
     )
     if manifest.mode == "dry_run":
+        for reason, count in pm.move_reason_counts:
+            print(f"  Moved packs ({reason}): {count}")
         print(f"Source pack dead fractions (packs with removals: {pm.packs_with_removals})")
         for bucket in pm.dead_fraction_histogram:
             print(

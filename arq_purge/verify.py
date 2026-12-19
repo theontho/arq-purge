@@ -58,7 +58,7 @@ from .storage import (
     list_directory,
     open_regular_file,
     record_inventory_stats,
-    regular_file_sizes,
+    regular_file_stats,
     validate_component,
 )
 
@@ -103,13 +103,13 @@ def _plan_entries(plan: Path, extra: frozenset[str], managed: bool) -> tuple[lis
     return dirs, files
 
 
-def object_file_sizes(
+def object_file_stats(
     plan: Path, extra: frozenset[str], *, allow_managed_source: bool
-) -> Iterator[tuple[Path, int]]:
+) -> Iterator[tuple[Path, os.stat_result]]:
     dirs, _ = _plan_entries(plan, extra, allow_managed_source)
     for name in dirs:
         if name in BLOB_NAMESPACES or name in extra:
-            yield from regular_file_sizes(plan / name, allow_managed_source=allow_managed_source)
+            yield from regular_file_stats(plan / name, allow_managed_source=allow_managed_source)
 
 
 def _record_paths(base: Path, *, managed: bool) -> Iterator[Path]:
@@ -542,7 +542,7 @@ class _Verifier:
     def coverage(self, reader: ObjectReader) -> None:
         plan = reader.root / reader.plan
         seen: set[str] = set()
-        for path, size in object_file_sizes(
+        for path, info in object_file_stats(
             plan, reader.unpacked_dirs, allow_managed_source=reader.allow_managed
         ):
             relative = "/" + path.relative_to(reader.root).as_posix()
@@ -557,6 +557,7 @@ class _Verifier:
                 self.orphans += 1
                 continue
             # Claims are disjoint, deduplicated and individually checked in bounds.
+            size = info.st_size
             self.packed_bytes += size
             dead = size - sum(end - start for start, end in reader.ranges[relative])
             if dead:
