@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import stat
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -456,14 +457,17 @@ def filter_errors(
     return retained, len(errors) - len(retained)
 
 
-def validate_decoded_size(node: Node, data_size: int) -> None:
-    if (
+def expects_decoded_size(node: Node) -> bool:
+    return (
         not node.is_tree
         and not node.deleted
         and not (node.v4_ext and node.v4_ext.is_sparse)
         and not stat.S_ISLNK(node.mac_st_mode)
-        and data_size != node.item_size
-    ):
+    )
+
+
+def validate_decoded_size(node: Node, data_size: int) -> None:
+    if expects_decoded_size(node) and data_size != node.item_size:
         raise ArqFormatError("Regular file decoded size mismatch")
 
 
@@ -486,10 +490,14 @@ class _Verifier:
         self.paths = PathIds()
         self.checked: dict[tuple[PhysicalKey, int], tuple[int, int, int]] = {}
 
-    def check_size(self, reader: ObjectReader, node: Node) -> None:
-        validate_decoded_size(
-            node, sum(self.blob_lengths[reader.claim(loc)] for loc in node.data_blob_locs)
-        )
+    def check_size(self, expected: int, keys: tuple[tuple[PhysicalKey, int], ...]) -> None:
+        if sum(self.blob_lengths[key] * count for key, count in keys) != expected:
+            raise ArqFormatError("Regular file decoded size mismatch")
+
+    def record_done(self, progress: ProgressTracker | None) -> None:
+        self.records += 1
+        if progress is not None:
+            progress.record_done()
 
     def visit(
         self, pipeline: BlobPipeline, node: Node, path: LogicalPath, declared: int | None = None
@@ -499,7 +507,10 @@ class _Verifier:
             self.excluded += 1
         pipeline.submit_node(node)
         # Verify writes nothing: check sizes once the node's blobs are consumed, not per tree.
-        pipeline.after(partial(self.check_size, reader, node))
+        # Defer only the expected size and key multiplicities, never the decoded node.
+        if expects_decoded_size(node):
+            keys = tuple(Counter(map(reader.claim, node.data_blob_locs)).items())
+            pipeline.after(partial(self.check_size, node.item_size, keys), len(keys))
         tree_loc = node.tree_blob_loc
         if tree_loc is None:
             return
@@ -611,9 +622,8 @@ class _Verifier:
                 )
                 self.excluded += removed
                 self.visit(pipeline, doc.node, root, doc.node_tree_version)
-                self.records += 1
-                if reader.progress is not None:
-                    pipeline.after(reader.progress.record_done)
+                # Count the record only once all of its blobs and sizes are checked.
+                pipeline.after(partial(self.record_done, reader.progress))
 
 
 def _verify_kept_packs(

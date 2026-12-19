@@ -2,6 +2,7 @@
 
 import os
 from collections import defaultdict
+from collections.abc import Callable, Container
 from contextlib import closing
 from functools import partial
 from hashlib import sha256
@@ -18,7 +19,8 @@ from arq_purge.blobs import BlobPipeline, ObjectReader, PackConfig, PhysicalKey
 from arq_purge.cli import main
 from arq_purge.errors import ArqFormatError, ArqSafetyError, ArqVerificationError
 from arq_purge.format import compress_arq
-from arq_purge.model import BackupConfig, BlobLoc, CompressionType
+from arq_purge.model import BackupConfig, BlobLoc, CompressionType, Node
+from arq_purge.report import Progress, ProgressTracker
 from arq_purge.rewriter import RewriteOptions, rewrite_backup_set
 from arq_purge.rules import RuleSet
 from arq_purge.synthetic import (
@@ -30,7 +32,7 @@ from arq_purge.synthetic import (
     SyntheticSnapshotSpec,
     build_synthetic_backup,
 )
-from arq_purge.verify import verify_backup_set
+from arq_purge.verify import _Verifier, verify_backup_set
 
 RULES = RuleSet.from_patterns(["remove"])
 KINDS = ("blobpacks", "largeblobpacks", "standardobjects")
@@ -419,6 +421,232 @@ def test_verify_window_spans_trees(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     report = verify_backup_set(source.root, source.plan_uuid, password=source.password, jobs=2)
     assert report.passed, report.errors
     assert later.is_set()
+
+
+def _only_scalars(value: object) -> bool:
+    if isinstance(value, tuple):
+        return all(_only_scalars(item) for item in value)
+    return isinstance(value, (int, str))
+
+
+def test_verify_defers_scalars_for_shared_subtrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Many logical paths reach one physical subtree whose file repeats one blob.
+    # The tree cache is per logical path, so every visit decodes a new file node
+    # while the one shared blob stays pending.
+    repeats, paths, budget = 1000, 64, 8
+    shared = SyntheticDirSpec((("file", SyntheticFileSpec((b"repeated",) * repeats)),))
+    root = SyntheticDirSpec(tuple((f"d{i}", shared) for i in range(paths)))
+    folder = SyntheticFolderSpec(
+        "base", "/base", "base", (SyntheticSnapshotSpec(1700000000, root),)
+    )
+    source = build_synthetic_backup(tmp_path / "source", SyntheticBackupSpec((folder,)))
+    monkeypatch.setattr(blobs, "_MAX_DEFERRED_KEYS", budget)
+    after = BlobPipeline.after
+    check_size = _Verifier.check_size
+    retained: list[tuple[int, int]] = []
+    checked: list[tuple[int, tuple[tuple[PhysicalKey, int], ...]]] = []
+
+    def track(pipeline: BlobPipeline, callback: Callable[[], None], keys: int = 0) -> None:
+        # Deferred callbacks hold no decoded nodes or locations; size checks hold scalars.
+        assert isinstance(callback, partial)
+        assert not any(isinstance(arg, (Node, BlobLoc)) for arg in callback.args)
+        assert _only_scalars(callback.args) or not keys
+        after(pipeline, callback, keys)
+        retained.append((pipeline._deferred, pipeline._deferred_keys))
+
+    def check(
+        verifier: _Verifier, expected: int, keys: tuple[tuple[PhysicalKey, int], ...]
+    ) -> None:
+        checked.append((expected, keys))
+        check_size(verifier, expected, keys)
+
+    monkeypatch.setattr(BlobPipeline, "after", track)
+    monkeypatch.setattr(_Verifier, "check_size", check)
+    report = verify_backup_set(source.root, source.plan_uuid, password=source.password, jobs=2)
+    assert report.passed, report.errors
+    assert report.records_checked == 1
+    # Every logical file is still checked, against one key with its multiplicity.
+    assert len(checked) == paths
+    assert {(expected, len(keys), keys[0][1]) for expected, keys in checked} == {
+        (repeats * len(b"repeated"), 1, repeats)
+    }
+    # The key budget drains the shared blob long before the callback cap.
+    assert max(keys for _, keys in retained) <= budget
+    assert max(count for count, _ in retained) <= budget
+
+
+@pytest.mark.parametrize("jobs", [1, 4])
+def test_records_checked_counts_completed_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: int
+) -> None:
+    def snapshot(date: int, other: bytes) -> SyntheticSnapshotSpec:
+        # Both records submit the failing blob first.
+        return SyntheticSnapshotSpec(
+            date,
+            SyntheticDirSpec(
+                (("a", SyntheticFileSpec(b"failing" * 8)), ("b", SyntheticFileSpec(other)))
+            ),
+        )
+
+    folder = SyntheticFolderSpec(
+        "base", "/base", "base", (snapshot(1700000000, b"one"), snapshot(1700000001, b"two"))
+    )
+    source = build_synthetic_backup(tmp_path / "source", SyntheticBackupSpec((folder,)))
+    progress: list[Progress] = []
+
+    def run() -> int:
+        progress.clear()
+        report = verify_backup_set(
+            source.root,
+            source.plan_uuid,
+            password=source.password,
+            progress=progress.append,
+            jobs=jobs,
+        )
+        assert report.passed == (report.errors == ())
+        assert max(p.records_done for p in progress) == report.records_checked
+        return report.records_checked
+
+    assert run() == 2
+    original = ObjectReader._decode_stored
+
+    def fail(reader: ObjectReader, loc: BlobLoc, stored: bytes) -> bytes:
+        plaintext = original(reader, loc, stored)
+        if plaintext == b"failing" * 8:
+            raise ArqFormatError("worker failed")
+        return plaintext
+
+    monkeypatch.setattr(ObjectReader, "_decode_stored", fail)
+    # Both records were traversed before the failure, but neither completed verification.
+    assert run() == 0
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_verify_orders_deferred_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail: bool
+) -> None:
+    root = SyntheticDirSpec(
+        (
+            ("a", SyntheticDirSpec((("file", SyntheticFileSpec(b"A" * 64, compression=0)),))),
+            ("b", SyntheticDirSpec((("file", SyntheticFileSpec(b"B" * 64, compression=0)),))),
+            ("remove", SyntheticFileSpec(b"removed")),
+        )
+    )
+    folder = SyntheticFolderSpec(
+        "base", "/base", "base", (SyntheticSnapshotSpec(1700000000, root),)
+    )
+    source = build_synthetic_backup(tmp_path / "source", SyntheticBackupSpec((folder,)))
+    output = tmp_path / "out"
+
+    def verifying(reader: ObjectReader) -> bool:
+        return reader.root != source.root
+
+    # Data blob keys of the verify phase in actual submission order.
+    order: list[PhysicalKey] = []
+    release = Event()
+    events: list[object] = []
+    submit = BlobPipeline.submit
+    init = BlobPipeline.__init__
+    decode = ObjectReader._decode_stored
+    check_size = _Verifier.check_size
+    record_done = _Verifier.record_done
+    revalidate = ObjectReader.revalidate
+
+    def track_submit(pipeline: BlobPipeline, loc: BlobLoc) -> None:
+        key = pipeline.reader.claim(loc)
+        new = key not in pipeline.known and key not in pipeline._pending
+        if verifying(pipeline.reader) and new:
+            order.append(key)
+        submit(pipeline, loc)
+        if verifying(pipeline.reader) and new and len(order) == 2:
+            # Release the first worker only once the second future has completed.
+            pipeline._pending[key].future.add_done_callback(lambda _: release.set())
+
+    def track_init(
+        pipeline: BlobPipeline,
+        reader: ObjectReader,
+        jobs: int,
+        known: Container[PhysicalKey],
+        consume: Callable[[PhysicalKey, BlobLoc, bytes, os.stat_result, int], None],
+    ) -> None:
+        def tracked(
+            key: PhysicalKey, loc: BlobLoc, raw: bytes, info: os.stat_result, size: int
+        ) -> None:
+            if verifying(reader):
+                assert current_thread() is main_thread()
+                events.append(("consume", key))
+            consume(key, loc, raw, info, size)
+
+        init(pipeline, reader, jobs, known, tracked)
+
+    def block(reader: ObjectReader, loc: BlobLoc, stored: bytes) -> bytes:
+        key = (loc.relative_path or "", loc.offset, loc.length)
+        if verifying(reader) and order and key == order[0]:
+            assert current_thread() is not main_thread()
+            assert release.wait(timeout=5)
+        return decode(reader, loc, stored)
+
+    def check(
+        verifier: _Verifier, expected: int, keys: tuple[tuple[PhysicalKey, int], ...]
+    ) -> None:
+        assert current_thread() is main_thread()
+        ((key, _),) = keys
+        events.append(("check", key))
+        if fail and key == order[0]:
+            raise ArqFormatError("size check failed")
+        check_size(verifier, expected, keys)
+
+    def track_record_done(verifier: _Verifier, progress: ProgressTracker | None) -> None:
+        events.append("record_done")
+        record_done(verifier, progress)
+
+    def track_revalidate(reader: ObjectReader) -> int:
+        if verifying(reader):
+            events.append("revalidate")
+        return revalidate(reader)
+
+    monkeypatch.setattr(BlobPipeline, "submit", track_submit)
+    monkeypatch.setattr(BlobPipeline, "__init__", track_init)
+    monkeypatch.setattr(ObjectReader, "_decode_stored", block)
+    monkeypatch.setattr(_Verifier, "check_size", check)
+    monkeypatch.setattr(_Verifier, "record_done", track_record_done)
+    monkeypatch.setattr(ObjectReader, "revalidate", track_revalidate)
+    progress: list[Progress] = []
+
+    def rewrite() -> None:
+        rewrite_backup_set(
+            source.root,
+            source.plan_uuid,
+            RULES,
+            output_root=output,
+            password=source.password,
+            options=RewriteOptions(dry_run=False, jobs=2),
+            progress=progress.append,
+        )
+
+    if fail:
+        with pytest.raises(ArqVerificationError, match="size check failed"):
+            rewrite()
+        assert events == [("consume", order[0]), ("check", order[0])]
+        assert not any(p.phase == "verify" and p.records_done for p in progress)
+        assert not output.exists()
+    else:
+        rewrite()
+        # B completed first, yet consumption and checks follow submission order,
+        # and revalidation only follows the last deferred callback.
+        assert events[:6] == [
+            ("consume", order[0]),
+            ("check", order[0]),
+            ("consume", order[1]),
+            ("check", order[1]),
+            "record_done",
+            "revalidate",
+        ]
+        assert output.exists()
+    assert len(order) == 2
+    assert release.is_set()
 
 
 def test_change_during_worker_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

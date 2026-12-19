@@ -45,6 +45,7 @@ DEFAULT_JOBS = min(4, os.cpu_count() or 1)
 _MAX_PENDING = 32
 _MAX_PENDING_BYTES = 64 * 1024 * 1024
 _MAX_DEFERRED = 4096
+_MAX_DEFERRED_KEYS = 65536
 
 PhysicalKey: TypeAlias = tuple[str, int, int] | tuple[str]
 PackNamespace: TypeAlias = Literal["blobpacks", "largeblobpacks", "treepacks"]
@@ -338,7 +339,7 @@ class _PendingBlob:
     length: int
     info: os.stat_result
     future: Future[tuple[bytes, int]]
-    after: list[Callable[[], None]] = field(default_factory=list)
+    after: list[tuple[Callable[[], None], int]] = field(default_factory=list)
 
 
 class BlobPipeline:
@@ -360,7 +361,7 @@ class BlobPipeline:
         self._pool = ThreadPoolExecutor(max_workers=jobs) if jobs > 1 else None
         self._pending: dict[PhysicalKey, _PendingBlob] = {}
         self._bytes = 0
-        self._deferred = 0
+        self._deferred = self._deferred_keys = 0
         self._large_decode = Lock()
 
     def _worker(
@@ -417,15 +418,19 @@ class BlobPipeline:
         for loc in node.xattrs_blob_locs:
             self.submit(loc)
 
-    def after(self, callback: Callable[[], None]) -> None:
-        """Run callback on this thread once every blob submitted so far has been consumed."""
+    def after(self, callback: Callable[[], None], keys: int = 0) -> None:
+        """Run callback on this thread once every blob submitted so far has been consumed.
+
+        keys counts the physical keys the callback retains, bounded beside the callback count.
+        """
         if not self._pending:
             callback()
             return
         # Consumption is FIFO, so the newest pending blob is consumed last.
-        next(reversed(self._pending.values())).after.append(callback)
+        next(reversed(self._pending.values())).after.append((callback, keys))
         self._deferred += 1
-        while self._deferred > _MAX_DEFERRED:
+        self._deferred_keys += keys
+        while self._deferred > _MAX_DEFERRED or self._deferred_keys > _MAX_DEFERRED_KEYS:
             self._drain_one()
 
     def _drain_one(self) -> None:
@@ -435,10 +440,11 @@ class BlobPipeline:
         os.close(pending.fd)
         self._bytes -= pending.length
         self._deferred -= len(pending.after)
+        self._deferred_keys -= sum(keys for _, keys in pending.after)
         if self.reader.progress is not None:
             self.reader.progress.read(pending.length)
         self.consume(key, pending.loc, raw, pending.info, decoded_size)
-        for callback in pending.after:
+        for callback, _ in pending.after:
             callback()
 
     def flush(self) -> None:
