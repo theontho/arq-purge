@@ -6,7 +6,9 @@ import gzip
 import io
 import json
 import math
+import struct
 import zlib
+from collections.abc import Iterator
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from typing import Never, NotRequired, TypedDict, cast
@@ -314,135 +316,323 @@ def _location_size(value: int) -> int:
     return value
 
 
-def _read_location(r: BinaryReader, version: TreeVersion) -> BlobLoc:
-    return BlobLoc(
-        blob_identifier=require_str(r.string(), "blobIdentifier"),
-        is_packed=r.boolean(),
-        is_large_pack=r.boolean() if version >= 2 else False,
-        relative_path=r.string(),
-        offset=_location_size(r.u64()),
-        length=_location_size(r.u64()),
-        stretch_encryption_key=r.boolean(),
-        compression_type=_compression(r.u32()),
-    )
+# Tree wire layout, big-endian. Booleans are single bytes that must be 0 or 1, so they are read
+# as "B" and checked; struct's "?" would accept any non-zero byte. A string is a present flag
+# followed, only when present, by a u64 length and that many UTF-8 bytes.
+_TREE_HEADER = struct.Struct(">IQ")  # version, child count
+_STRING_HEADER = struct.Struct(">BQ")  # present flag, UTF-8 length
+_U64 = struct.Struct(">Q")
+_LOCATION_TAIL = struct.Struct(">QQBI")  # offset, length, stretchEncryptionKey, compressionType
+_NODE_OS_TYPE_AND_DATA_COUNT = struct.Struct(">IQ")
+_NODE_SIZES_AND_TIMES = struct.Struct(">QQ6q")
+# deleted, dev, ino, mode, nlink, uid, gid, rdev, flags, winAttrs
+_NODE_STAT = struct.Struct(">BiQ4IiII")
+_NODE_REPARSE = struct.Struct(">IB")  # reparseTag, reparsePointIsDirectory
+_NODE_V4_EXT = struct.Struct(">qqIBBQQ")  # added sec/nsec, documentID, 2 flags, sparse size, holes
+_SPARSE_HOLE = struct.Struct(">QQ")
+_COMPRESSION_TYPES: tuple[CompressionType, CompressionType, CompressionType] = (0, 1, 2)
 
 
-def _write_location(w: BinaryWriter, version: TreeVersion, loc: BlobLoc) -> None:
-    w.string(require_str(loc.blob_identifier))
-    w.boolean(loc.is_packed)
+def _truncated() -> ArqFormatError:
+    return ArqFormatError("Truncated binary data")
+
+
+def _invalid_boolean() -> ArqFormatError:
+    return ArqFormatError("Invalid boolean")
+
+
+def _invalid_count() -> ArqFormatError:
+    return ArqFormatError("Invalid array count")
+
+
+# Tree readers take the buffer and a position and return the value with the next position.
+# Reading past the end raises IndexError or struct.error, and bad UTF-8 raises
+# UnicodeDecodeError; decode_tree turns all three into ArqFormatError.
+
+
+def _read_string(raw: bytes, pos: int) -> tuple[str | None, int]:
+    present = raw[pos]
+    if not present:
+        return None, pos + 1
+    if present > 1:
+        raise _invalid_boolean()
+    length: int = _U64.unpack_from(raw, pos + 1)[0]
+    start = pos + 1 + _U64.size
+    stop = start + length
+    if stop > len(raw):
+        raise _truncated()
+    return raw[start:stop].decode("utf-8"), stop
+
+
+def _read_location(raw: bytes, pos: int, version: TreeVersion) -> tuple[BlobLoc, int]:
+    blob_identifier, pos = _read_string(raw, pos)
+    if blob_identifier is None:
+        raise ArqFormatError("Expected string: blobIdentifier")
+    is_packed = raw[pos]
+    is_large_pack = 0
     if version >= 2:
-        w.boolean(loc.is_large_pack)
+        is_large_pack = raw[pos + 1]
+        pos += 2
+    else:
+        pos += 1
+    if (is_packed | is_large_pack) > 1:
+        raise _invalid_boolean()
+    relative_path, pos = _read_string(raw, pos)
+    tail: tuple[int, ...] = _LOCATION_TAIL.unpack_from(raw, pos)
+    offset, length, stretch, compression = tail
+    if stretch > 1:
+        raise _invalid_boolean()
+    if offset > _MAX_LOCATION or length > _MAX_LOCATION:
+        raise ArqFormatError("Blob offset or length exceeds Arq reader bounds")
+    if compression > 2:
+        raise ArqFormatError("Unsupported compression type")
+    loc = BlobLoc(
+        blob_identifier,
+        is_packed == 1,
+        is_large_pack == 1,
+        relative_path,
+        offset,
+        length,
+        stretch == 1,
+        _COMPRESSION_TYPES[compression],
+    )
+    return loc, pos + _LOCATION_TAIL.size
+
+
+def _read_locations(
+    raw: bytes, pos: int, version: TreeVersion, count: int
+) -> tuple[tuple[BlobLoc, ...], int]:
+    if count > _MAX_COUNT or count > len(raw) - pos:
+        raise _invalid_count()
+    locs: list[BlobLoc] = []
+    for _ in range(count):
+        loc, pos = _read_location(raw, pos, version)
+        locs.append(loc)
+    return tuple(locs), pos
+
+
+def _read_v4(raw: bytes, pos: int) -> tuple[NodeV4Ext, int]:
+    fields: tuple[int, ...] = _NODE_V4_EXT.unpack_from(raw, pos)
+    added_sec, added_nsec, document_id, has_document_id, is_sparse, sparse_size, hole_count = fields
+    pos += _NODE_V4_EXT.size
+    if (has_document_id | is_sparse) > 1:
+        raise _invalid_boolean()
+    holes: tuple[SparseHole, ...] = ()
+    if hole_count:
+        if hole_count > _MAX_COUNT or hole_count > len(raw) - pos:
+            raise _invalid_count()
+        stop = pos + hole_count * _SPARSE_HOLE.size
+        if stop > len(raw):
+            raise _truncated()
+        hole_fields: Iterator[tuple[int, ...]] = _SPARSE_HOLE.iter_unpack(raw[pos:stop])
+        holes = tuple(SparseHole(first, second) for first, second in hole_fields)
+        pos = stop
+    ext = NodeV4Ext(
+        added_sec,
+        added_nsec,
+        document_id,
+        has_document_id == 1,
+        is_sparse == 1,
+        sparse_size,
+        holes,
+    )
+    return ext, pos
+
+
+def _read_node(raw: bytes, pos: int, version: TreeVersion) -> tuple[Node, int]:
+    is_tree = raw[pos]
+    pos += 1
+    tree_blob_loc = None
+    if is_tree:
+        if is_tree > 1:
+            raise _invalid_boolean()
+        tree_blob_loc, pos = _read_location(raw, pos, version)
+    os_type_and_count: tuple[int, ...] = _NODE_OS_TYPE_AND_DATA_COUNT.unpack_from(raw, pos)
+    computer_os_type, data_count = os_type_and_count
+    pos += _NODE_OS_TYPE_AND_DATA_COUNT.size
+    data_blob_locs: tuple[BlobLoc, ...] = ()
+    if data_count:
+        data_blob_locs, pos = _read_locations(raw, pos, version, data_count)
+    has_acl = raw[pos]
+    pos += 1
+    acl_blob_loc = None
+    if has_acl:
+        if has_acl > 1:
+            raise _invalid_boolean()
+        acl_blob_loc, pos = _read_location(raw, pos, version)
+    xattrs_count: int = _U64.unpack_from(raw, pos)[0]
+    pos += _U64.size
+    xattrs_blob_locs: tuple[BlobLoc, ...] = ()
+    if xattrs_count:
+        xattrs_blob_locs, pos = _read_locations(raw, pos, version, xattrs_count)
+    sizes_and_times: tuple[int, ...] = _NODE_SIZES_AND_TIMES.unpack_from(raw, pos)
+    size, files, mtime, mtime_ns, ctime, ctime_ns, crtime, crtime_ns = sizes_and_times
+    pos += _NODE_SIZES_AND_TIMES.size
+    user_name, pos = _read_string(raw, pos)
+    group_name, pos = _read_string(raw, pos)
+    stat: tuple[int, ...] = _NODE_STAT.unpack_from(raw, pos)
+    deleted, dev, ino, mode, nlink, uid, gid, rdev, flags, win_attrs = stat
+    pos += _NODE_STAT.size
+    reparse_tag = 0
+    reparse_point_is_directory = 0
+    if version >= 2:
+        reparse: tuple[int, ...] = _NODE_REPARSE.unpack_from(raw, pos)
+        reparse_tag, reparse_point_is_directory = reparse
+        pos += _NODE_REPARSE.size
+    if (deleted | reparse_point_is_directory) > 1:
+        raise _invalid_boolean()
+    v4_ext = None
+    if version == 4:
+        v4_ext, pos = _read_v4(raw, pos)
+    # Positional in Node field order: keyword arguments make this call about 40% slower.
+    node = Node(
+        is_tree == 1,
+        tree_blob_loc,
+        computer_os_type,
+        data_blob_locs,
+        acl_blob_loc,
+        xattrs_blob_locs,
+        size,
+        files,
+        mtime,
+        mtime_ns,
+        ctime,
+        ctime_ns,
+        crtime,
+        crtime_ns,
+        user_name,
+        group_name,
+        deleted == 1,
+        dev,
+        ino,
+        mode,
+        nlink,
+        uid,
+        gid,
+        rdev,
+        flags,
+        win_attrs,
+        reparse_tag,
+        reparse_point_is_directory == 1,
+        v4_ext,
+    )
+    return node, pos
+
+
+def _require_ints(*values: int) -> tuple[int, ...]:
+    """Reject bools and other int subclasses, which struct would silently pack as integers."""
+    for value in values:
+        require_int(value)
+    return values
+
+
+def _write_string(out: bytearray, value: str | None) -> None:
+    if value is None:
+        out.append(0)
+        return
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ArqFormatError("Invalid Unicode string") from exc
+    out += _STRING_HEADER.pack(1, len(encoded))
+    out += encoded
+
+
+def _write_location(out: bytearray, version: TreeVersion, loc: BlobLoc) -> None:
+    _write_string(out, require_str(loc.blob_identifier))
+    out.append(require_bool(loc.is_packed))
+    if version >= 2:
+        out.append(require_bool(loc.is_large_pack))
     elif loc.is_large_pack:
         raise ArqFormatError("Tree v1 cannot represent large packs")
-    w.string(loc.relative_path)
-    w.u64(_location_size(loc.offset))
-    w.u64(_location_size(loc.length))
-    w.boolean(loc.stretch_encryption_key)
-    w.u32(_compression(loc.compression_type))
-
-
-def _read_v4(r: BinaryReader) -> NodeV4Ext:
-    return NodeV4Ext(
-        added_time_sec=r.i64(),
-        added_time_nsec=r.i64(),
-        document_id=r.u32(),
-        has_document_id=r.boolean(),
-        is_sparse=r.boolean(),
-        sparse_logical_size=r.u64(),
-        holes=tuple(SparseHole(r.u64(), r.u64()) for _ in range(r.count())),
+    _write_string(out, loc.relative_path)
+    offset, length = _require_ints(loc.offset, loc.length)
+    out += _LOCATION_TAIL.pack(
+        _location_size(offset),
+        _location_size(length),
+        require_bool(loc.stretch_encryption_key),
+        _compression(loc.compression_type),
     )
 
 
-def _read_node(r: BinaryReader, version: TreeVersion) -> Node:
-    is_tree = r.boolean()
-    return Node(
-        is_tree=is_tree,
-        tree_blob_loc=_read_location(r, version) if is_tree else None,
-        computer_os_type=r.u32(),
-        data_blob_locs=tuple(_read_location(r, version) for _ in range(r.count())),
-        acl_blob_loc=_read_location(r, version) if r.boolean() else None,
-        xattrs_blob_locs=tuple(_read_location(r, version) for _ in range(r.count())),
-        item_size=r.u64(),
-        contained_files_count=r.u64(),
-        modification_time_sec=r.i64(),
-        modification_time_nsec=r.i64(),
-        change_time_sec=r.i64(),
-        change_time_nsec=r.i64(),
-        creation_time_sec=r.i64(),
-        creation_time_nsec=r.i64(),
-        user_name=r.string(),
-        group_name=r.string(),
-        deleted=r.boolean(),
-        mac_st_dev=r.i32(),
-        mac_st_ino=r.u64(),
-        mac_st_mode=r.u32(),
-        mac_st_nlink=r.u32(),
-        mac_st_uid=r.u32(),
-        mac_st_gid=r.u32(),
-        mac_st_rdev=r.i32(),
-        mac_st_flags=r.u32(),
-        win_attrs=r.u32(),
-        reparse_tag=r.u32() if version >= 2 else 0,
-        reparse_point_is_directory=r.boolean() if version >= 2 else False,
-        v4_ext=_read_v4(r) if version == 4 else None,
-    )
+def _write_locations(out: bytearray, version: TreeVersion, locs: tuple[BlobLoc, ...]) -> None:
+    for loc in locs:
+        _write_location(out, version, loc)
 
 
-def _write_node(w: BinaryWriter, version: TreeVersion, node: Node) -> None:
+def _write_count(count: int) -> int:
+    if count > _MAX_COUNT:
+        raise ArqFormatError("Array too large")
+    return count
+
+
+def _write_node(out: bytearray, version: TreeVersion, node: Node) -> None:
     if node.is_tree != (node.tree_blob_loc is not None):
         raise ArqFormatError("Inconsistent tree location")
-    w.boolean(node.is_tree)
+    out.append(require_bool(node.is_tree))
     if node.tree_blob_loc is not None:
-        _write_location(w, version, node.tree_blob_loc)
-    w.u32(node.computer_os_type)
-    w.count(len(node.data_blob_locs))
-    for loc in node.data_blob_locs:
-        _write_location(w, version, loc)
-    w.boolean(node.acl_blob_loc is not None)
+        _write_location(out, version, node.tree_blob_loc)
+    out += _NODE_OS_TYPE_AND_DATA_COUNT.pack(
+        require_int(node.computer_os_type), _write_count(len(node.data_blob_locs))
+    )
+    _write_locations(out, version, node.data_blob_locs)
+    out.append(node.acl_blob_loc is not None)
     if node.acl_blob_loc is not None:
-        _write_location(w, version, node.acl_blob_loc)
-    w.count(len(node.xattrs_blob_locs))
-    for loc in node.xattrs_blob_locs:
-        _write_location(w, version, loc)
-    w.u64(node.item_size)
-    w.u64(node.contained_files_count)
-    w.i64(node.modification_time_sec)
-    w.i64(node.modification_time_nsec)
-    w.i64(node.change_time_sec)
-    w.i64(node.change_time_nsec)
-    w.i64(node.creation_time_sec)
-    w.i64(node.creation_time_nsec)
-    w.string(node.user_name)
-    w.string(node.group_name)
-    w.boolean(node.deleted)
-    w.i32(node.mac_st_dev)
-    w.u64(node.mac_st_ino)
-    w.u32(node.mac_st_mode)
-    w.u32(node.mac_st_nlink)
-    w.u32(node.mac_st_uid)
-    w.u32(node.mac_st_gid)
-    w.i32(node.mac_st_rdev)
-    w.u32(node.mac_st_flags)
-    w.u32(node.win_attrs)
+        _write_location(out, version, node.acl_blob_loc)
+    out += _U64.pack(_write_count(len(node.xattrs_blob_locs)))
+    _write_locations(out, version, node.xattrs_blob_locs)
+    out += _NODE_SIZES_AND_TIMES.pack(
+        *_require_ints(
+            node.item_size,
+            node.contained_files_count,
+            node.modification_time_sec,
+            node.modification_time_nsec,
+            node.change_time_sec,
+            node.change_time_nsec,
+            node.creation_time_sec,
+            node.creation_time_nsec,
+        )
+    )
+    _write_string(out, node.user_name)
+    _write_string(out, node.group_name)
+    out += _NODE_STAT.pack(
+        require_bool(node.deleted),
+        *_require_ints(
+            node.mac_st_dev,
+            node.mac_st_ino,
+            node.mac_st_mode,
+            node.mac_st_nlink,
+            node.mac_st_uid,
+            node.mac_st_gid,
+            node.mac_st_rdev,
+            node.mac_st_flags,
+            node.win_attrs,
+        ),
+    )
     if version >= 2:
-        w.u32(node.reparse_tag)
-        w.boolean(node.reparse_point_is_directory)
+        out += _NODE_REPARSE.pack(
+            require_int(node.reparse_tag), require_bool(node.reparse_point_is_directory)
+        )
     elif node.reparse_tag or node.reparse_point_is_directory:
         raise ArqFormatError("Tree v1 cannot represent reparse fields")
     ext = node.v4_ext
     if (version == 4) != (ext is not None):
         raise ArqFormatError("Incompatible v4 extension")
     if ext is not None:
-        w.i64(ext.added_time_sec)
-        w.i64(ext.added_time_nsec)
-        w.u32(ext.document_id)
-        w.boolean(ext.has_document_id)
-        w.boolean(ext.is_sparse)
-        w.u64(ext.sparse_logical_size)
-        w.count(len(ext.holes))
+        added_sec, added_nsec, document_id = _require_ints(
+            ext.added_time_sec, ext.added_time_nsec, ext.document_id
+        )
+        out += _NODE_V4_EXT.pack(
+            added_sec,
+            added_nsec,
+            document_id,
+            require_bool(ext.has_document_id),
+            require_bool(ext.is_sparse),
+            require_int(ext.sparse_logical_size),
+            _write_count(len(ext.holes)),
+        )
         for hole in ext.holes:
-            w.u64(hole.first)
-            w.u64(hole.second)
+            out += _SPARSE_HOLE.pack(*_require_ints(hole.first, hole.second))
 
 
 def _child_name(name: str | None, seen: set[str]) -> str:
@@ -453,27 +643,42 @@ def _child_name(name: str | None, seen: set[str]) -> str:
 
 
 def decode_tree(raw: bytes) -> Tree:
-    reader = BinaryReader(raw)
-    version = _tree_version(reader.u32())
-    seen: set[str] = set()
-    children = tuple(
-        (_child_name(reader.string(), seen), _read_node(reader, version))
-        for _ in range(reader.count())
-    )
-    reader.require_eof()
-    return Tree(version, children)
+    _check_size(len(raw), MAX_BLOB_SIZE)
+    try:
+        header: tuple[int, ...] = _TREE_HEADER.unpack_from(raw, 0)
+        version = _tree_version(header[0])
+        pos = _TREE_HEADER.size
+        count = header[1]
+        if count > _MAX_COUNT or count > len(raw) - pos:
+            raise _invalid_count()
+        seen: set[str] = set()
+        children: list[tuple[str, Node]] = []
+        for _ in range(count):
+            name, pos = _read_string(raw, pos)
+            name = _child_name(name, seen)
+            node, pos = _read_node(raw, pos, version)
+            children.append((name, node))
+    except (IndexError, struct.error) as exc:
+        raise _truncated() from exc
+    except UnicodeDecodeError as exc:
+        raise ArqFormatError("Invalid UTF-8 string") from exc
+    if pos != len(raw):
+        raise ArqFormatError("Unexpected trailing bytes")
+    return Tree(version, tuple(children))
 
 
 def encode_tree(tree: Tree) -> bytes:
-    writer = BinaryWriter()
     version = _tree_version(tree.version)
-    writer.u32(version)
-    writer.count(len(tree.children))
+    out = bytearray(_TREE_HEADER.pack(version, _write_count(len(tree.children))))
     seen: set[str] = set()
-    for name, node in tree.children:
-        writer.string(_child_name(name, seen))
-        _write_node(writer, version, node)
-    return writer.finish()
+    try:
+        for name, node in tree.children:
+            _write_string(out, _child_name(name, seen))
+            _write_node(out, version, node)
+            _check_size(len(out), MAX_BLOB_SIZE)
+    except struct.error as exc:
+        raise ArqFormatError("Integer outside wire range") from exc
+    return bytes(out)
 
 
 def _unwrap(data: bytes, keyset: Arq7KeySet | None, *, allow_plaintext: bool = False) -> bytes:
