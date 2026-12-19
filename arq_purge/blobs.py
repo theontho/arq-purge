@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import os
 from collections import Counter, OrderedDict
+from collections.abc import Callable, Container
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path
 from sys import intern
+from threading import Lock
+from traceback import clear_frames
+from types import TracebackType
 from typing import BinaryIO, Literal, TypeAlias
 from uuid import uuid4
 
@@ -21,7 +26,7 @@ from .crypto import (
 )
 from .errors import ArqFormatError, ArqSafetyError
 from .format import compress_arq, decompress_arq, require_str
-from .model import BackupConfig, BlobLoc, CompressionType
+from .model import BackupConfig, BlobLoc, CompressionType, Node
 from .report import PackMigrationReport, ProgressTracker
 from .storage import (
     PACK_NAMESPACES,
@@ -35,6 +40,10 @@ from .storage import (
     validate_component,
     validate_storage_rel_path,
 )
+
+DEFAULT_JOBS = min(4, os.cpu_count() or 1)
+_MAX_PENDING = 32
+_MAX_PENDING_BYTES = 64 * 1024 * 1024
 
 PhysicalKey: TypeAlias = tuple[str, int, int] | tuple[str]
 PackNamespace: TypeAlias = Literal["blobpacks", "largeblobpacks", "treepacks"]
@@ -263,11 +272,7 @@ class ObjectReader:
 
     def read(self, loc: BlobLoc) -> tuple[bytes, os.stat_result]:
         fd, info, offset, length = self._bounds(loc)
-        raw = os.pread(fd, length, offset)
-        if file_version(os.fstat(fd)) != file_version(info):
-            raise ArqSafetyError("Source changed during read")
-        if len(raw) != length:
-            raise ArqFormatError("Truncated blob")
+        raw = _read_range(fd, info, offset, length)
         if self.progress is not None:
             self.progress.read(length)
         return raw, info
@@ -279,8 +284,13 @@ class ObjectReader:
             self.keyset.blob_id_salt if self.keyset else b"",
         )
 
+    def _unwrap(self, raw: bytes) -> bytes:
+        return decrypt_arqo(raw, self.keyset) if self.keyset else raw
+
     def decode(self, loc: BlobLoc, raw: bytes) -> bytes:
-        stored = decrypt_arqo(raw, self.keyset) if self.keyset else raw
+        return self._decode_stored(loc, self._unwrap(raw))
+
+    def _decode_stored(self, loc: BlobLoc, stored: bytes) -> bytes:
         plaintext = decompress_arq(stored, loc.compression_type)
         if self.identifier(plaintext) != loc.blob_identifier:
             raise ArqFormatError("Blob identifier mismatch")
@@ -305,6 +315,132 @@ class ObjectReader:
             if current != version:
                 raise ArqSafetyError("Source object changed during rewrite")
         return len(self._file_versions)
+
+
+def _read_range(fd: int, info: os.stat_result, offset: int, length: int) -> bytes:
+    raw = os.pread(fd, length, offset)
+    if file_version(os.fstat(fd)) != file_version(info):
+        raise ArqSafetyError("Source changed during read")
+    if len(raw) != length:
+        raise ArqFormatError("Truncated blob")
+    return raw
+
+
+@dataclass(slots=True)
+class _PendingBlob:
+    loc: BlobLoc
+    fd: int
+    length: int
+    info: os.stat_result
+    future: Future[tuple[bytes, int]]
+
+
+class BlobPipeline:
+    """One traversal producer and ordered consumer. Workers own only pinned reads and decode."""
+
+    def __init__(
+        self,
+        reader: ObjectReader,
+        jobs: int,
+        known: Container[PhysicalKey],
+        consume: Callable[[PhysicalKey, BlobLoc, bytes, os.stat_result, int], None],
+    ) -> None:
+        if type(jobs) is not int or jobs < 1:
+            raise ArqFormatError("Invalid blob worker count")
+        self.reader = reader
+        self.known = known
+        self.consume = consume
+        self._limit = min(_MAX_PENDING, 2 * jobs)
+        self._pool = ThreadPoolExecutor(max_workers=jobs) if jobs > 1 else None
+        self._pending: dict[PhysicalKey, _PendingBlob] = {}
+        self._bytes = 0
+        self._large_decode = Lock()
+
+    def _worker(
+        self, loc: BlobLoc, fd: int, info: os.stat_result, offset: int, length: int
+    ) -> tuple[bytes, int]:
+        raw = _read_range(fd, info, offset, length)
+        stored = self.reader._unwrap(raw)
+        # A tiny compressed object can expand to MAX_BLOB_SIZE. Serialize large
+        # LZ4 allocations and gzip (no trustworthy size), including the hash.
+        if loc.compression_type == 1 or (
+            loc.compression_type == 2 and int.from_bytes(stored[:4], "big") > 4 * 1024 * 1024
+        ):
+            with self._large_decode:
+                try:
+                    return raw, len(self.reader._decode_stored(loc, stored))
+                except Exception as exc:
+                    # Failed futures would otherwise retain expanded plaintext
+                    # in traceback locals even after releasing the lock.
+                    clear_frames(exc.__traceback__)
+                    raise
+        return raw, len(self.reader._decode_stored(loc, stored))
+
+    def submit(self, loc: BlobLoc) -> None:
+        key = self.reader.claim(loc)
+        if key in self.known or key in self._pending:
+            return
+        if self._pool is None:
+            raw, info = self.reader.read(loc)
+            self.consume(key, loc, raw, info, len(self.reader.decode(loc, raw)))
+            return
+        fd, info, offset, length = self.reader._bounds(loc)
+        while self._pending and (
+            len(self._pending) >= self._limit or self._bytes + length > _MAX_PENDING_BYTES
+        ):
+            self._drain_one()
+        # The reader's LRU can evict the original descriptor during traversal.
+        pinned = os.dup(fd)
+        try:
+            future = self._pool.submit(self._worker, loc, pinned, info, offset, length)
+        except BaseException:
+            self._pool.shutdown(cancel_futures=True)
+            os.close(pinned)
+            raise
+        self._pending[key] = _PendingBlob(loc, pinned, length, info, future)
+        self._bytes += length
+        if length > _MAX_PENDING_BYTES:
+            self.flush()  # One oversize object alone, subject to the existing format limits.
+
+    def submit_node(self, node: Node) -> None:
+        for loc in node.data_blob_locs:
+            self.submit(loc)
+        if node.acl_blob_loc is not None:
+            self.submit(node.acl_blob_loc)
+        for loc in node.xattrs_blob_locs:
+            self.submit(loc)
+
+    def _drain_one(self) -> None:
+        key, pending = next(iter(self._pending.items()))
+        raw, decoded_size = pending.future.result()
+        del self._pending[key]
+        os.close(pending.fd)
+        self._bytes -= pending.length
+        if self.reader.progress is not None:
+            self.reader.progress.read(pending.length)
+        self.consume(key, pending.loc, raw, pending.info, decoded_size)
+
+    def flush(self) -> None:
+        while self._pending:
+            self._drain_one()
+
+    def __enter__(self) -> BlobPipeline:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        try:
+            if exc_type is None:
+                self.flush()
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(cancel_futures=True)
+            while self._pending:
+                os.close(self._pending.popitem()[1].fd)
 
 
 def _copy_pack(source: BinaryIO, target: BinaryIO, size: int) -> int:
@@ -376,26 +512,34 @@ class BlobMigrator:
         if not read_data:
             self.warnings.add("Trees-only dry-run: data, ACL and xattr blobs were not verified")
 
+    def pipeline(self, jobs: int) -> BlobPipeline:
+        return BlobPipeline(self.reader, jobs, self._migrated, self._store)
+
     def migrate(self, loc: BlobLoc) -> BlobLoc:
         return self.migrate_with_size(loc)[0]
 
     def migrate_with_size(self, loc: BlobLoc) -> tuple[BlobLoc, int]:
         key = self.reader.claim(loc)
-        if key in self._migrated:
-            previous, length = self._migrated[key]
-            return (previous if loc.is_packed else loc), length
-        raw = None
-        decoded_size = 0
-        if self.read_data:
-            raw, info = self.reader.read(loc)
-            size = len(raw)
-            decoded_size = len(self.reader.decode(loc, raw))
-            if self.reader.keyset is None and is_arqo_encrypted(raw):
-                self.warnings.add(
-                    "Unencrypted object begins with ARQO; magic-based readers may fail"
-                )
-        else:
-            size = self.reader.checked_length(loc)
+        if key not in self._migrated:
+            if self.read_data:
+                raw, info = self.reader.read(loc)
+                self._store(key, loc, raw, info, len(self.reader.decode(loc, raw)))
+            else:
+                self._store(key, loc, None, None, 0)
+        previous, length = self._migrated[key]
+        return (previous if loc.is_packed else loc), length
+
+    def _store(
+        self,
+        key: PhysicalKey,
+        loc: BlobLoc,
+        raw: bytes | None,
+        info: os.stat_result | None,
+        decoded_size: int,
+    ) -> None:
+        size = self.reader.checked_length(loc) if raw is None else len(raw)
+        if raw is not None and self.reader.keyset is None and is_arqo_encrypted(raw):
+            self.warnings.add("Unencrypted object begins with ARQO; magic-based readers may fail")
         if key[0] in self.kept:
             result = loc
             self._kept_blobs += 1
@@ -409,6 +553,7 @@ class BlobMigrator:
             parts = tuple(key[0][1:].split("/"))
             if self.root is not None:
                 assert raw is not None
+                assert info is not None
                 if self.config.copy_mode == "copy":
                     stage_bytes(self.root, parts, raw)
                 else:
@@ -427,7 +572,6 @@ class BlobMigrator:
         self._migrated[key] = (result, decoded_size)
         if self.reader.progress is not None:
             self.reader.progress.blobs = len(self._migrated) - self._kept_blobs
-        return result, decoded_size
 
     def write_tree(self, source: BlobLoc, rewritten: bytes | None) -> BlobLoc:
         """None means no change to the encoded tree, even if its pack must move."""

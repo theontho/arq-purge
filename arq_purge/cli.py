@@ -14,7 +14,7 @@ from typing import Literal, TypeVar
 from unicodedata import normalize
 
 from . import __version__
-from .blobs import PackConfig
+from .blobs import DEFAULT_JOBS, PackConfig
 from .errors import (
     ArqInvalidPasswordError,
     ArqPurgeError,
@@ -147,6 +147,13 @@ def _add_rule_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _jobs(value: str) -> int:
+    jobs = int(value)
+    if jobs < 1:
+        raise argparse.ArgumentTypeError("--jobs must be positive")
+    return jobs
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arq-purge",
@@ -277,6 +284,13 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_p.add_argument("--json", action="store_true", default=False)
 
     for command in (rewrite_p, verify_p, fresh):
+        command.add_argument(
+            "--jobs",
+            type=_jobs,
+            default=DEFAULT_JOBS,
+            metavar="N",
+            help="Blob workers (default: min(4, CPU count); 1 disables threading)",
+        )
         command.add_argument(
             "--max-unused-percent",
             type=int,
@@ -578,6 +592,7 @@ def _cmd_rewrite(ns: argparse.Namespace) -> int:
     progress = _progress_callback(ns)
     options = RewriteOptions(
         dry_run=not apply_mode,
+        jobs=_ns_int(ns, "jobs"),
         read_data=not trees_only,
         publish_mode="group-readable" if _ns_bool(ns, "group_readable") else "private",
         pack_config=PackConfig(
@@ -675,6 +690,7 @@ def _cmd_verify(ns: argparse.Namespace) -> int:
                 rules,
                 password=password,
                 progress=progress,
+                jobs=_ns_int(ns, "jobs"),
                 max_unused_percent=_ns_int(ns, "max_unused_percent"),
             )
         return verify_backup_set(
@@ -684,6 +700,7 @@ def _cmd_verify(ns: argparse.Namespace) -> int:
             rules=rules,
             progress=progress,
             strict_storage=_ns_bool(ns, "strict_storage"),
+            jobs=_ns_int(ns, "jobs"),
             max_unused_percent=_ns_int(ns, "max_unused_percent"),
             source_root=Path(source_str) if source_str is not None else None,
         )

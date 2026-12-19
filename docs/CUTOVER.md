@@ -75,6 +75,19 @@ as a rewrite source or write output there; Arq's own agent directory is always r
 12. Only after validation, verification and restores succeed, retire the moved-aside
     original. Purged history is then permanently lost.
 
+## Blob workers
+
+`rewrite`, `verify` and `check-fresh` accept `--jobs N` (default: the smaller
+of 4 and the CPU count). Use `--jobs 1` for synchronous reads. The setting
+need not match between steps. Workers read and verify data, ACLs and xattrs;
+the traversal commits results in order. New pack UUIDs and encryption IVs and
+session keys are still random, not derived from worker timing.
+
+At most 32 blobs and 64 MiB of stored content are queued, counting running
+and completed work. A larger blob runs alone. This is not a total RAM limit:
+allow for tree and object indexes, decrypt and decode buffers, and expansion
+of compressed blobs. Large LZ4 and gzip decodes run one at a time.
+
 ## Partial repacking
 
 Use the same `--max-unused-percent N` (integer 0–100, default 10) for dry run,

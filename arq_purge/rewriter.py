@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 
 from . import __version__
-from .blobs import BlobMigrator, PackConfig, PhysicalKey
+from .blobs import DEFAULT_JOBS, BlobMigrator, PackConfig, PhysicalKey
 from .compare import compare_with_source
 from .errors import ArqFormatError, ArqRuleError, ArqSafetyError
 from .format import (
@@ -81,6 +81,7 @@ class RewriteOptions:
     removed_report_descendants: bool = False
     read_data: bool = True
     publish_mode: Literal["private", "group-readable"] = "private"
+    jobs: int = DEFAULT_JOBS
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +291,8 @@ _RewriteKey: TypeAlias = tuple[PhysicalKey, int]
 class _Rewriter:
     def __init__(self, blobs: BlobMigrator, rules: RuleSet, options: RewriteOptions) -> None:
         self.blobs = blobs
+        self.pipeline = blobs.pipeline(options.jobs)
+        self.parallel = options.jobs > 1 and options.read_data
         self.rules = rules
         self.options = options
         self.active: set[PhysicalKey] = set()
@@ -430,15 +433,21 @@ class _Rewriter:
             if cached.location.is_packed:
                 loc = cached.location
             self.last_subtree = cached
+            node = replace(node, tree_blob_loc=loc, item_size=size, contained_files_count=count)
+        if not self.parallel:
+            return self.finish_node(node)
+        # Continue the walk in depth-first order. Only the containing tree
+        # needs the final locations and decoded sizes, before encoding it.
+        self.pipeline.submit_node(node)
+        return node
+
+    def finish_node(self, node: Node) -> Node:
         data = tuple(self.blobs.migrate_with_size(item) for item in node.data_blob_locs)
         if self.options.read_data:
             validate_decoded_size(node, sum(length for _, length in data))
         migrate = self.blobs.migrate
         return replace(
             node,
-            tree_blob_loc=loc,
-            item_size=size,
-            contained_files_count=count,
             data_blob_locs=tuple(item for item, _ in data),
             acl_blob_loc=migrate(node.acl_blob_loc) if node.acl_blob_loc else None,
             xattrs_blob_locs=tuple(migrate(item) for item in node.xattrs_blob_locs),
@@ -480,6 +489,10 @@ class _Rewriter:
                         removed_below.append(sub)
         original = _totals(source)
         self.check_totals(original, stored)
+        if self.parallel:
+            self.pipeline.flush()
+            for index, (name, child) in enumerate(children):
+                children[index] = name, self.finish_node(child)
         tree = Tree(source.version, tuple(children))
         location = self.blobs.write_tree(source_loc, None if tree == source else encode_tree(tree))
         return _Subtree(
@@ -547,6 +560,9 @@ class _Rewriter:
                     self._aggregate("--drop-folder", entry, dropped=True)
                 continue
             node = self.node(doc.node, root, removed)
+            if self.parallel:
+                self.pipeline.flush()
+                node = self.finish_node(node)
             assert self.last_subtree is not None
             validate_root_version(doc.node_tree_version, self.last_subtree.version)
             after += node.item_size
@@ -696,9 +712,11 @@ def rewrite_backup_set_detailed(
                 blobs.reader, inventory, rules, options.pack_config, options.max_tree_depth
             )
             rewrite = _Rewriter(blobs, rules, options)
-            folders = tuple(
-                rewrite.folder(folder, inventory, error_warnings) for folder in inventory.folders
-            )
+            with rewrite.pipeline:
+                folders = tuple(
+                    rewrite.folder(folder, inventory, error_warnings)
+                    for folder in inventory.folders
+                )
             if rewrite.conflicts:
                 raise ProtectionConflicts(tuple(rewrite.conflicts.values()))
             blobs.finalize()
@@ -749,6 +767,7 @@ def rewrite_backup_set_detailed(
                 progress=progress,
                 strict_storage=True,
                 max_unused_percent=options.pack_config.max_unused_percent,
+                jobs=options.jobs,
                 _planned_packs=(reader, dead_packs),
             )
             assert_verified(verification)

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
+import os
 import stat
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .blobs import KeptPack, ObjectReader, PackConfig, PhysicalKey
+from .blobs import DEFAULT_JOBS, BlobPipeline, KeptPack, ObjectReader, PackConfig, PhysicalKey
 from .crypto import Arq7KeySet
 from .errors import (
     ArqFormatError,
@@ -484,25 +485,18 @@ class _Verifier:
         self.paths = PathIds()
         self.checked: dict[tuple[PhysicalKey, int], tuple[int, int, int]] = {}
 
-    def blob_length(self, reader: ObjectReader, loc: BlobLoc) -> int:
-        key = reader.claim(loc)
-        if key not in self.blob_lengths:
-            self.blob_lengths[key] = len(reader.plaintext(loc))
-            if reader.progress is not None:
-                reader.progress.blobs = len(self.blob_lengths)
-        return self.blob_lengths[key]
+    def check_size(self, reader: ObjectReader, node: Node) -> None:
+        validate_decoded_size(
+            node, sum(self.blob_lengths[reader.claim(loc)] for loc in node.data_blob_locs)
+        )
 
     def visit(
-        self, reader: ObjectReader, node: Node, path: LogicalPath, declared: int | None = None
+        self, pipeline: BlobPipeline, node: Node, path: LogicalPath, declared: int | None = None
     ) -> None:
+        reader = pipeline.reader
         if self.rules.match(path.absolute, path.relative, is_dir=node.is_tree):
             self.excluded += 1
-        data_size = sum(self.blob_length(reader, loc) for loc in node.data_blob_locs)
-        for loc in node.xattrs_blob_locs:
-            self.blob_length(reader, loc)
-        if node.acl_blob_loc is not None:
-            self.blob_length(reader, node.acl_blob_loc)
-        validate_decoded_size(node, data_size)
+        pipeline.submit_node(node)
         tree_loc = node.tree_blob_loc
         if tree_loc is None:
             return
@@ -519,10 +513,13 @@ class _Verifier:
                 reader.progress.trees = len(self.trees)
             size = count = 0
             for name, child in tree.children:
-                self.visit(reader, child, path.child(name))
+                self.visit(pipeline, child, path.child(name))
                 if not child.deleted:
                     size += child.item_size
                     count += child.contained_files_count if child.is_tree else 1
+            pipeline.flush()
+            for _, child in tree.children:
+                self.check_size(reader, child)
             self.active.remove(key)
             cached = (size, count, tree.version)
             self.checked[key, path_id] = cached
@@ -563,6 +560,7 @@ class _Verifier:
         password: str | None,
         allow_managed_source: bool,
         progress: ProgressCallback | None,
+        jobs: int,
     ) -> None:
         inventory = read_inventory(
             target_root, plan_uuid, password, allow_managed_source=allow_managed_source
@@ -581,12 +579,22 @@ class _Verifier:
                 reader.progress = ProgressTracker(
                     progress, "verify", sum(f.total for f in inventory.folders)
                 )
-            self.check_records(inventory, reader)
+
+            def remember(
+                key: PhysicalKey, loc: BlobLoc, raw: bytes, info: os.stat_result, size: int
+            ) -> None:
+                self.blob_lengths[key] = size
+                if reader.progress is not None:
+                    reader.progress.blobs = len(self.blob_lengths)
+
+            with BlobPipeline(reader, jobs, self.blob_lengths, remember) as pipeline:
+                self.check_records(inventory, pipeline)
             reader.validate_ranges()
             self.coverage(reader)
             reader.revalidate()
 
-    def check_records(self, inventory: Inventory, reader: ObjectReader) -> None:
+    def check_records(self, inventory: Inventory, pipeline: BlobPipeline) -> None:
+        reader = pipeline.reader
         for folder in inventory.folders:
             if self.rules.should_drop_folder(folder.uuid) or self.rules.matches_root(
                 LogicalPath.from_local_path(folder.meta.local_path).absolute
@@ -602,7 +610,9 @@ class _Verifier:
                     doc.original, root, self.rules, source=(reader, doc.node), destination=True
                 )
                 self.excluded += removed
-                self.visit(reader, doc.node, root, doc.node_tree_version)
+                self.visit(pipeline, doc.node, root, doc.node_tree_version)
+                pipeline.flush()
+                self.check_size(reader, doc.node)
                 self.records += 1
                 if reader.progress is not None:
                     reader.progress.record_done()
@@ -643,6 +653,7 @@ def verify_backup_set(
     strict_storage: bool = False,
     source_root: Path | None = None,
     max_unused_percent: int = 10,
+    jobs: int = DEFAULT_JOBS,
     _planned_packs: tuple[ObjectReader, dict[str, KeptPack]] | None = None,
 ) -> VerificationReport:
     """Strict storage rejects orphans and dead bytes except in proven source copies."""
@@ -653,7 +664,7 @@ def verify_backup_set(
         before = record_inventory_stats(
             target_root, plan_uuid, allow_managed_source=allow_managed_source, include_objects=True
         )
-        verifier.run(target_root, plan_uuid, password, allow_managed_source, progress)
+        verifier.run(target_root, plan_uuid, password, allow_managed_source, progress, jobs)
         if verifier.dead_packs:
             if _planned_packs is not None:
                 # The publishing rewrite retains its source versions for final revalidation.
@@ -747,6 +758,7 @@ def check_fresh(
     password: str | None = None,
     progress: ProgressCallback | None = None,
     max_unused_percent: int = 10,
+    jobs: int = DEFAULT_JOBS,
 ) -> VerificationReport:
     """Complete cutover gate. Raise on inventory, replacement or equivalence failure."""
     check_distinct_roots_and_live_inventory(source_root, live_root, new_root, plan_uuid)
@@ -758,6 +770,7 @@ def check_fresh(
         progress=progress,
         strict_storage=True,
         max_unused_percent=max_unused_percent,
+        jobs=jobs,
         source_root=source_root,
     )
     assert_verified(report)
