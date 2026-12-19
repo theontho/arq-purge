@@ -17,7 +17,7 @@ from dataclasses import fields, replace
 from functools import partial
 from struct import pack
 from time import perf_counter
-from typing import TypeVar, cast
+from typing import TYPE_CHECKING, ClassVar, Self, SupportsIndex, TypeVar, cast
 
 import pytest
 
@@ -32,6 +32,9 @@ from arq_purge.model import (
     Tree,
     TreeVersion,
 )
+
+if TYPE_CHECKING:
+    from _typeshed import ReadableBuffer
 
 PLAN = "24FE25CA-063E-41A2-816A-B190CF570421"
 
@@ -551,6 +554,7 @@ def test_malformed_bytes_rejected_like_legacy(version: TreeVersion) -> None:
 
 _INT_PROBES: tuple[object, ...] = (
     -1,
+    3,
     2**31 - 1,
     2**31,
     -(2**31) - 1,
@@ -574,6 +578,7 @@ _PROBES_BY_ANNOTATION: dict[object, tuple[object, ...]] = {
     "bool": _BOOL_PROBES,
     "str": _STRING_PROBES,
     "str | None": _STRING_PROBES,
+    "CompressionType": _INT_PROBES,
 }
 
 
@@ -682,6 +687,126 @@ def test_count_limits_match_legacy(version: TreeVersion, monkeypatch: pytest.Mon
         assert _encoded(encode_tree, candidate) == "rejected: ArqFormatError"
         _assert_decodes_like_legacy(raw)
         assert _decoded(decode_tree, raw) == "rejected: ArqFormatError"
+
+
+class _PeakBytearray(bytearray):
+    """Encoder output buffer that records the largest size it ever reached."""
+
+    peak: ClassVar[int] = 0
+
+    def _record(self) -> None:
+        _PeakBytearray.peak = max(_PeakBytearray.peak, len(self))
+
+    # bytearray narrows MutableSequence.__iadd__ to buffers; mirror bytearray, not the ABC.
+    def __iadd__(self, value: ReadableBuffer) -> Self:  # type: ignore[override]
+        result = super().__iadd__(value)
+        self._record()
+        return result
+
+    def append(self, item: SupportsIndex) -> None:
+        super().append(item)
+        self._record()
+
+
+def _bounded_encoding_cases() -> list[tuple[str, Tree]]:
+    loc = BlobLoc("b", False, False, "x" * 128, 0, 1, False, 0)
+    holes = tuple(SparseHole(index, 1) for index in range(1000))
+    return [
+        ("data locations", Tree(2, (("x", Node(data_blob_locs=(loc,) * 1000)),))),
+        ("xattr locations", Tree(2, (("x", Node(xattrs_blob_locs=(loc,) * 1000)),))),
+        ("sparse holes", Tree(4, (("x", Node(v4_ext=NodeV4Ext(holes=holes))),))),
+        ("children", Tree(2, tuple((f"child{index}", Node()) for index in range(1000)))),
+        ("long name", Tree(2, (("x" * 100_000, Node()),))),
+    ]
+
+
+@pytest.mark.parametrize(
+    "tree",
+    [tree for _, tree in _bounded_encoding_cases()],
+    ids=[label for label, _ in _bounded_encoding_cases()],
+)
+def test_encoding_stops_at_size_limit(tree: Tree, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tree far over MAX_BLOB_SIZE is rejected before its buffer grows past the limit.
+
+    Only fixed-width fields are written without a prior size check. The longest run of them
+    between two checks (a location tail, a node's flags and counts, its sizes and times) is
+    under 128 bytes, however many locations, holes or children follow.
+    """
+    import arq_purge.format
+
+    limit = 256
+    monkeypatch.setattr(arq_purge.format, "MAX_BLOB_SIZE", limit)
+    monkeypatch.setattr(sys.modules[__name__], "_LEGACY_MAX_BLOB_SIZE", limit)
+    monkeypatch.setattr(arq_purge.format, "bytearray", _PeakBytearray, raising=False)
+    monkeypatch.setattr(_PeakBytearray, "peak", 0)
+    with pytest.raises(ArqFormatError, match="size exceeds limit"):
+        encode_tree(tree)
+    assert _PeakBytearray.peak < limit + 128
+    assert _encoded(legacy_encode_tree, tree) == "rejected: ArqFormatError"
+
+
+def test_reviewer_size_reproducer_stays_within_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """1,000 locations with 128-character paths against a 256-byte limit."""
+    import arq_purge.format
+
+    loc = BlobLoc("b", False, False, "x" * 128, 0, 1, False, 0)
+    tree = Tree(2, (("x", Node(data_blob_locs=(loc,) * 1000)),))
+    monkeypatch.setattr(arq_purge.format, "MAX_BLOB_SIZE", 256)
+    monkeypatch.setattr(arq_purge.format, "bytearray", _PeakBytearray, raising=False)
+    monkeypatch.setattr(_PeakBytearray, "peak", 0)
+    with pytest.raises(ArqFormatError):
+        encode_tree(tree)
+    assert _PeakBytearray.peak <= 256
+
+
+def _malformed_model_trees() -> list[Tree]:
+    """Values of the wrong shape that the previous codec rejected with TypeError or
+    AttributeError instead of ArqFormatError."""
+    loc = BlobLoc("b", False, False, None, 0, 1, False, 0)
+    v4_node = Node(v4_ext=NodeV4Ext())
+    trees: list[Tree] = []
+    for value in (None, 5, "x", object()):
+        not_none = () if value is None else (value,)
+        not_str = () if isinstance(value, str) else not_none
+        for array in ("data_blob_locs", "xattrs_blob_locs"):
+            trees.append(Tree(4, (("x", _with_field(v4_node, array, value)),)))
+        trees.append(Tree(4, (("x", Node(v4_ext=_with_field(NodeV4Ext(), "holes", value))),)))
+        trees.append(Tree(4, (("x", Node(v4_ext=NodeV4Ext(holes=(cast(SparseHole, value),)))),)))
+        trees.append(Tree(2, (("x", Node(data_blob_locs=(cast(BlobLoc, value),))),)))
+        trees.append(Tree(2, (("x", cast(Node, value)),)))
+        trees.append(Tree(2, (cast(tuple[str, Node], value),)))
+        trees.append(Tree(2, cast(tuple[tuple[str, Node], ...], value)))
+        for bad in not_none:
+            trees.append(Tree(4, (("x", _with_field(Node(), "v4_ext", bad)),)))
+            trees.append(Tree(2, (("x", Node(acl_blob_loc=cast(BlobLoc, bad))),)))
+            trees.append(Tree(2, (("x", _with_field(Node(is_tree=True), "tree_blob_loc", bad)),)))
+        for bad in not_str:
+            for string in ("user_name", "group_name"):
+                trees.append(Tree(2, (("x", _with_field(Node(), string, bad)),)))
+            trees.append(Tree(2, ((cast(str, bad), Node()),)))
+            relative_path = _with_field(loc, "relative_path", bad)
+            trees.append(Tree(2, (("x", Node(data_blob_locs=(relative_path,))),)))
+    trees.append(Tree(2, (("x", _with_field(Node(computer_os_type=-1), "data_blob_locs", None)),)))
+    return trees
+
+
+@pytest.mark.parametrize("tree", _malformed_model_trees())
+def test_malformed_model_values_raise_format_error(tree: Tree) -> None:
+    with pytest.raises(ArqFormatError):
+        encode_tree(tree)
+
+
+def test_list_collections_still_encode_like_tuples() -> None:
+    tree = feature_tree(4)
+    (name, node), second = tree.children
+    assert node.v4_ext is not None
+    listed = _with_field(node, "data_blob_locs", list(node.data_blob_locs))
+    listed = _with_field(listed, "xattrs_blob_locs", list(node.xattrs_blob_locs))
+    listed = _with_field(
+        listed, "v4_ext", _with_field(node.v4_ext, "holes", list(node.v4_ext.holes))
+    )
+    listed_tree = Tree(4, cast(tuple[tuple[str, Node], ...], [[name, listed], second]))
+    assert encode_tree(listed_tree) == legacy_encode_tree(listed_tree) == encode_tree(tree)
 
 
 # --- Microbenchmark ---------------------------------------------------------------------------

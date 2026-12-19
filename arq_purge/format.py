@@ -8,7 +8,7 @@ import json
 import math
 import struct
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from typing import Never, NotRequired, TypedDict, cast
@@ -522,65 +522,113 @@ def _read_node(raw: bytes, pos: int, version: TreeVersion) -> tuple[Node, int]:
 def _require_ints(*values: int) -> tuple[int, ...]:
     """Reject bools and other int subclasses, which struct would silently pack as integers."""
     for value in values:
-        require_int(value)
+        if type(value) is not int:
+            raise ArqFormatError("Expected integer: value")
     return values
 
 
-def _write_string(out: bytearray, value: str | None) -> None:
+def _require_bools(*values: object) -> None:
+    for value in values:
+        if type(value) is not bool:
+            raise ArqFormatError("Expected boolean: value")
+
+
+def _too_large() -> ArqFormatError:
+    return ArqFormatError("Uncompressed size exceeds limit")
+
+
+def _model_array(value: object, name: str) -> Sequence[object]:
+    # Lists are accepted as before; anything else would otherwise leak TypeError from len().
+    if not isinstance(value, (tuple, list)):
+        raise ArqFormatError(f"Expected array: {name}")
+    if len(value) > _MAX_COUNT:
+        raise ArqFormatError("Array too large")
+    return value
+
+
+# Tree writers check the prospective size before every variable-length string and sparse hole,
+# so a malformed tree is rejected with only a few fixed-width fields past MAX_BLOB_SIZE,
+# instead of after encoding a whole child of up to a million locations.
+
+
+def _write_string(out: bytearray, value: object) -> None:
     if value is None:
         out.append(0)
         return
+    if not isinstance(value, str):
+        raise ArqFormatError("Expected string")
     try:
         encoded = value.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ArqFormatError("Invalid Unicode string") from exc
+    if len(out) + _STRING_HEADER.size + len(encoded) > MAX_BLOB_SIZE:
+        raise _too_large()
     out += _STRING_HEADER.pack(1, len(encoded))
     out += encoded
 
 
-def _write_location(out: bytearray, version: TreeVersion, loc: BlobLoc) -> None:
+def _write_location(out: bytearray, version: TreeVersion, loc: object) -> None:
+    if not isinstance(loc, BlobLoc):
+        raise ArqFormatError("Expected BlobLoc")
+    _require_bools(loc.is_packed, loc.stretch_encryption_key)
+    offset, length = _require_ints(loc.offset, loc.length)
+    if not (0 <= offset <= _MAX_LOCATION and 0 <= length <= _MAX_LOCATION):
+        raise ArqFormatError("Blob offset or length exceeds Arq reader bounds")
+    compression = _compression(loc.compression_type)
     _write_string(out, require_str(loc.blob_identifier))
-    out.append(require_bool(loc.is_packed))
+    out.append(loc.is_packed)
     if version >= 2:
         out.append(require_bool(loc.is_large_pack))
     elif loc.is_large_pack:
         raise ArqFormatError("Tree v1 cannot represent large packs")
     _write_string(out, loc.relative_path)
-    offset, length = _require_ints(loc.offset, loc.length)
-    out += _LOCATION_TAIL.pack(
-        _location_size(offset),
-        _location_size(length),
-        require_bool(loc.stretch_encryption_key),
-        _compression(loc.compression_type),
+    out += _LOCATION_TAIL.pack(offset, length, loc.stretch_encryption_key, compression)
+
+
+def _write_v4(out: bytearray, ext: object) -> None:
+    if not isinstance(ext, NodeV4Ext):
+        raise ArqFormatError("Expected NodeV4Ext")
+    added_sec, added_nsec, document_id = _require_ints(
+        ext.added_time_sec, ext.added_time_nsec, ext.document_id
     )
+    holes = _model_array(ext.holes, "holes")
+    out += _NODE_V4_EXT.pack(
+        added_sec,
+        added_nsec,
+        document_id,
+        require_bool(ext.has_document_id),
+        require_bool(ext.is_sparse),
+        require_int(ext.sparse_logical_size),
+        len(holes),
+    )
+    for hole in holes:
+        if not isinstance(hole, SparseHole):
+            raise ArqFormatError("Expected SparseHole")
+        if len(out) + _SPARSE_HOLE.size > MAX_BLOB_SIZE:
+            raise _too_large()
+        out += _SPARSE_HOLE.pack(*_require_ints(hole.first, hole.second))
 
 
-def _write_locations(out: bytearray, version: TreeVersion, locs: tuple[BlobLoc, ...]) -> None:
-    for loc in locs:
-        _write_location(out, version, loc)
-
-
-def _write_count(count: int) -> int:
-    if count > _MAX_COUNT:
-        raise ArqFormatError("Array too large")
-    return count
-
-
-def _write_node(out: bytearray, version: TreeVersion, node: Node) -> None:
+def _write_node(out: bytearray, version: TreeVersion, node: object) -> None:
+    if not isinstance(node, Node):
+        raise ArqFormatError("Expected Node")
     if node.is_tree != (node.tree_blob_loc is not None):
         raise ArqFormatError("Inconsistent tree location")
     out.append(require_bool(node.is_tree))
     if node.tree_blob_loc is not None:
         _write_location(out, version, node.tree_blob_loc)
-    out += _NODE_OS_TYPE_AND_DATA_COUNT.pack(
-        require_int(node.computer_os_type), _write_count(len(node.data_blob_locs))
-    )
-    _write_locations(out, version, node.data_blob_locs)
+    computer_os_type = require_uint(node.computer_os_type, "computerOSType", 32)
+    data_blob_locs = _model_array(node.data_blob_locs, "dataBlobLocs")
+    out += _NODE_OS_TYPE_AND_DATA_COUNT.pack(computer_os_type, len(data_blob_locs))
+    for loc in data_blob_locs:
+        _write_location(out, version, loc)
     out.append(node.acl_blob_loc is not None)
     if node.acl_blob_loc is not None:
         _write_location(out, version, node.acl_blob_loc)
-    out += _U64.pack(_write_count(len(node.xattrs_blob_locs)))
-    _write_locations(out, version, node.xattrs_blob_locs)
+    xattrs_blob_locs = _model_array(node.xattrs_blob_locs, "xattrsBlobLocs")
+    out += _U64.pack(len(xattrs_blob_locs))
+    for loc in xattrs_blob_locs:
+        _write_location(out, version, loc)
     out += _NODE_SIZES_AND_TIMES.pack(
         *_require_ints(
             node.item_size,
@@ -615,28 +663,21 @@ def _write_node(out: bytearray, version: TreeVersion, node: Node) -> None:
         )
     elif node.reparse_tag or node.reparse_point_is_directory:
         raise ArqFormatError("Tree v1 cannot represent reparse fields")
-    ext = node.v4_ext
-    if (version == 4) != (ext is not None):
+    if (version == 4) != (node.v4_ext is not None):
         raise ArqFormatError("Incompatible v4 extension")
-    if ext is not None:
-        added_sec, added_nsec, document_id = _require_ints(
-            ext.added_time_sec, ext.added_time_nsec, ext.document_id
-        )
-        out += _NODE_V4_EXT.pack(
-            added_sec,
-            added_nsec,
-            document_id,
-            require_bool(ext.has_document_id),
-            require_bool(ext.is_sparse),
-            require_int(ext.sparse_logical_size),
-            _write_count(len(ext.holes)),
-        )
-        for hole in ext.holes:
-            out += _SPARSE_HOLE.pack(*_require_ints(hole.first, hole.second))
+    if node.v4_ext is not None:
+        _write_v4(out, node.v4_ext)
 
 
-def _child_name(name: str | None, seen: set[str]) -> str:
-    if not name or name in (".", "..") or "/" in name or "\x00" in name or name in seen:
+def _child_name(name: object, seen: set[str]) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or "/" in name
+        or "\x00" in name
+        or name in seen
+    ):
         raise ArqFormatError("Invalid or duplicate child name")
     seen.add(name)
     return name
@@ -669,10 +710,16 @@ def decode_tree(raw: bytes) -> Tree:
 
 def encode_tree(tree: Tree) -> bytes:
     version = _tree_version(tree.version)
-    out = bytearray(_TREE_HEADER.pack(version, _write_count(len(tree.children))))
+    children = _model_array(tree.children, "children")
+    out = bytearray(_TREE_HEADER.pack(version, len(children)))
     seen: set[str] = set()
+    name: object
+    node: object
     try:
-        for name, node in tree.children:
+        for child in children:
+            if not isinstance(child, (tuple, list)) or len(child) != 2:
+                raise ArqFormatError("Expected (name, node) child")
+            name, node = child
             _write_string(out, _child_name(name, seen))
             _write_node(out, version, node)
             _check_size(len(out), MAX_BLOB_SIZE)
