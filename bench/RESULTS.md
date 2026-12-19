@@ -55,6 +55,27 @@ A validating backup on Drive ran for more than 12 h on the 4 GB set.
 
 Profile, `gdrive` dry run under cProfile: about 80% of the time is the pure-Python tree codec, with 18 M field reads. About 20% is C work: HMAC, SHA-256, `pread`, AES and LZ4. The run is single-threaded.
 
+## arq-purge after #5, #6 and #7, timed under an exclusive agent-coord lease (`dev`, 3 snapshots)
+
+These runs used the storage host (8 cores, HDD-backed ZFS) with a 4-core lease. Three cores were kept free and a `bench` lock was held, so no other heavy job overlapped.
+
+| Run | Wall | Peak RSS |
+|---|---:|---:|
+| Python dry run, shipped protected paths, `--jobs 1` | 511 s | 599 MB |
+| Python dry run, shipped protected paths, `--jobs 4` | 405 s | 829 MB |
+| Python dry run, rules only (default jobs) | 461 s | 831 MB |
+| Go read-only dry run, rules only (identical report, 292 lines) | 268 s | 521 MB |
+| Python apply + verify + equivalence, `--jobs 4` | 907 s | 844 MB |
+
+**Correctness:** the same build's apply passed verification and the ground-truth check (every kept file in all 3 snapshots is content-identical).
+
+**Partial re-pack:** #5's per-pack threshold kept 0 of the 655 source packs. Arq interleaves excluded and wanted data in nearly every pack. The repository-wide budget in #13 addresses this; its measurement is pending.
+
+**Where the time goes:**
+- The dry run reads all 28.9 GB of referenced data. The Go time (268 s, about 110 MB/s) is close to the HDD read limit, and Python adds about 200 s of CPU on top.
+- The apply also rewrites everything when no packs are kept.
+- restic's 57 s purge reads and writes only the packs it re-packs.
+
 ## Planned: comparison with other incremental backup tools
 
 Same datasets and generations. Same storage host over SFTP, with Google Drive through rclone where a tool supports it.
