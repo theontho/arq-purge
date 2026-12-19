@@ -513,3 +513,10 @@ def test_managed_roots_from_environment(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setenv(storage.MANAGED_ROOTS_ENV, "relative/path")
     with pytest.raises(ArqSafetyError, match="absolute"):
         storage.managed_roots()
+
+
+@pytest.mark.parametrize("ignored", ["@eaDir", "@EADIR", ".ds_store", ".DS_STORE"])
+def test_storage_paths_reject_ignored_entries_in_any_case(ignored: str) -> None:
+    # On case-insensitive volumes these names resolve to entries the inventory walk skips.
+    with pytest.raises(ArqSafetyError):
+        storage.validate_storage_rel_path(f"/PLAN/blobpacks/{ignored}/x.pack", "PLAN")

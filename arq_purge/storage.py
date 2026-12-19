@@ -20,6 +20,7 @@ PACK_NAMESPACES = frozenset({"blobpacks", "largeblobpacks", "treepacks"})
 UNPACKED_NAMESPACES = frozenset({"standardobjects", "standardiaobjects"})
 BLOB_NAMESPACES = PACK_NAMESPACES | UNPACKED_NAMESPACES
 IGNORED_ENTRIES = frozenset({".DS_Store", "@eaDir"})
+_IGNORED_FOLDED = frozenset(name.casefold() for name in IGNORED_ENTRIES)
 _STAGING: dict[Path, os.stat_result] = {}
 _MANAGED = (Path("/Library/Application Support/ArqAgent"),)
 # Live Arq storage locations (SFTP/NAS paths, SMB mounts) that must never be read as a
@@ -47,7 +48,7 @@ def validate_storage_rel_path(
         or parts[2] not in namespaces
         or "\x00" in path
         or "\\" in path
-        or any(part in ("", ".", "..") or part in IGNORED_ENTRIES for part in parts[1:])
+        or any(part in ("", ".", "..") or part.casefold() in _IGNORED_FOLDED for part in parts[1:])
     ):
         raise ArqSafetyError("Invalid storage path, plan or namespace")
     return parts[1:]
