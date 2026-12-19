@@ -9,13 +9,12 @@ ACL and xattr blob identifiers; and the output contains nothing the source did n
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .blobs import ObjectReader, PhysicalKey
+from .blobs import KeptPack, ObjectReader, PhysicalKey
 from .errors import ArqVerificationError
 from .format import decode_tree, require_list, require_object
 from .model import BlobLoc, JsonObject, Node
@@ -68,6 +67,7 @@ class _Comparer:
 
     def node(self, src: Node, out: Node, path: LogicalPath, declared: int | None = None) -> bool:
         """Return True if anything beneath this node was removed by a rule."""
+        self.audit.retained(src, out)
         if _metadata(src) != _metadata(out):
             raise ArqVerificationError(f"Metadata differs at {_where(path)}")
         pairs = (
@@ -164,11 +164,12 @@ def compare_inventories(
     output_reader: ObjectReader,
     rules: RuleSet,
     *,
-    kept_packs: Iterable[str] = (),
+    kept_packs: dict[str, KeptPack] | None = None,
+    allow_removed: bool = False,
 ) -> EquivalenceResult:
     if source.metadata != output.metadata:
         raise ArqVerificationError("Plan metadata or keyset changed")
-    audit = RemovalAudit(source_reader, rules, kept_packs=kept_packs)
+    audit = RemovalAudit(source_reader, rules, kept_packs=kept_packs, allow_removed=allow_removed)
     comparer = _Comparer(rules, source_reader, output_reader, audit)
     remaining = {folder.uuid: folder for folder in output.folders}
     records = 0
@@ -210,6 +211,7 @@ def compare_inventories(
                 source_reader.progress.record_done()
     if remaining:
         raise ArqVerificationError("Output contains folders absent from the source")
+    audit.check_accounting()
     source_reader.validate_ranges()
     output_reader.validate_ranges()
     return EquivalenceResult(records, len(comparer.memo))
@@ -224,7 +226,8 @@ def compare_with_source(
     password: str | None = None,
     allow_managed_source: bool = False,
     progress: ProgressCallback | None = None,
-    kept_packs: Iterable[str] = (),
+    kept_packs: dict[str, KeptPack] | None = None,
+    allow_removed: bool = False,
 ) -> EquivalenceResult:
     """Compare metadata and trees; run destination verification separately for data bytes."""
     source = read_inventory(
@@ -262,5 +265,11 @@ def compare_with_source(
                 progress, "compare", total
             )
         return compare_inventories(
-            source, output, source_reader, output_reader, rules, kept_packs=kept_packs
+            source,
+            output,
+            source_reader,
+            output_reader,
+            rules,
+            kept_packs=kept_packs,
+            allow_removed=allow_removed,
         )

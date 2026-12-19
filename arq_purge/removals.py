@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TypeAlias
 
-from .blobs import ObjectReader, PhysicalKey
+from .blobs import KeptPack, ObjectReader, PhysicalKey
 from .errors import ArqFormatError, ArqSafetyError
 from .format import decode_tree
-from .model import Node, PathParts, Tree
-from .packing import removed_storage_key, storage_name_key
+from .model import BlobLoc, Node, PathParts, Tree
+from .packing import removed_bytes, removed_storage_key, storage_name_key
 from .rules import CompiledRule, LogicalPath, PathIds, RuleSet, component_key
 
 
@@ -196,25 +196,54 @@ class RemovedEntry:
         )
 
 
+def _locations(node: Node) -> tuple[BlobLoc | None, ...]:
+    return (*node.data_blob_locs, *node.xattrs_blob_locs, node.acl_blob_loc, node.tree_blob_loc)
+
+
 class RemovalAudit:
     def __init__(
         self,
         reader: ObjectReader,
         rules: RuleSet,
         *,
-        kept_packs: Iterable[str] = (),
+        kept_packs: dict[str, KeptPack] | None = None,
+        allow_removed: bool = False,
         descendants: bool = False,
         max_depth: int = 256,
     ) -> None:
         self.reader = reader
         self.rules = rules
-        self.kept_packs = frozenset(storage_name_key(name) for name in kept_packs)
+        self.kept_packs = kept_packs or {}
+        self.kept_names = {storage_name_key(name) for name in self.kept_packs}
+        self.allow_removed = allow_removed
+        self.removed: dict[str, set[BlobLoc]] = defaultdict(set)
+        self.unproven = {loc for pack in self.kept_packs.values() for loc in pack.shared}
         self.descendants = descendants
         self.max_depth = max_depth
         self.paths = PathIds()
         self.active: set[PhysicalKey] = set()
         self.memo: dict[tuple[PhysicalKey, int, int, _Coverage], tuple[RemovedEntry, ...]] = {}
         self.log = Authorizations()
+
+    def retained(self, node: Node, output: Node | None = None) -> None:
+        if not self.unproven:
+            return
+        source = _locations(node)
+        target = source if output is None else _locations(output)
+        for loc, other in zip(source, target, strict=False):
+            if loc is not None and loc == other:
+                self.unproven.discard(loc)
+
+    def check_accounting(self) -> None:
+        if self.unproven:
+            raise ArqSafetyError("Missing retained owner of a shared object")
+        for name, pack in self.kept_packs.items():
+            items = self.removed.get(name, set())
+            if (
+                not pack.shared.issubset(items)
+                or removed_bytes(name, pack, items) != pack.removed_bytes
+            ):
+                raise ArqSafetyError("Kept removed byte accounting mismatch")
 
     def check_folder(self, path: LogicalPath, unsupported: int) -> str | None:
         if unsupported and self.kept_packs:
@@ -250,16 +279,21 @@ class RemovalAudit:
     ) -> tuple[RemovedEntry, ...]:
         if self.kept_packs:
             # Check each removed owner, including files and memoized directories.
-            for item in (
-                *node.data_blob_locs,
-                *node.xattrs_blob_locs,
-                node.acl_blob_loc,
-                node.tree_blob_loc,
-            ):
-                if item is not None:
-                    key_name = removed_storage_key(self.reader, item)
-                    if key_name is None or key_name in self.kept_packs:
-                        raise ArqSafetyError("Removed object may reference a kept pack")
+            for item in _locations(node):
+                if item is None:
+                    continue
+                key_name = removed_storage_key(self.reader, item)
+                if key_name is not None and key_name not in self.kept_names:
+                    continue
+                name = item.relative_path
+                if (
+                    key_name is None
+                    or not self.allow_removed
+                    or name is None
+                    or name not in self.kept_packs
+                ):
+                    raise ArqSafetyError("Removed object may reference a kept pack")
+                self.removed[name].add(item)
         loc = node.tree_blob_loc
         if loc is None:
             return ()

@@ -480,6 +480,7 @@ class _Verifier:
     def __init__(self, rules: RuleSet, *, strict_storage: bool = False) -> None:
         self.rules = rules
         self.strict_storage = strict_storage
+        self.packed_bytes = 0
         self.dead_pack_bytes = 0
         self.dead_packs: dict[str, KeptPack] = {}
         self.errors: list[str] = []
@@ -556,6 +557,7 @@ class _Verifier:
                 self.orphans += 1
                 continue
             # Claims are disjoint, deduplicated and individually checked in bounds.
+            self.packed_bytes += size
             dead = size - sum(end - start for start, end in reader.ranges[relative])
             if dead:
                 self.dead_pack_bytes += dead
@@ -634,7 +636,13 @@ def _verify_kept_packs(
     max_unused_percent: int,
 ) -> None:
     for name, pack in actual.items():
-        if planned.get(name) != pack or pack.dead * 100 > pack.size * max_unused_percent:
+        expected = planned.get(name)
+        if (
+            expected is None
+            or (expected.size, expected.dead, expected.ranges)
+            != (pack.size, pack.dead, pack.ranges)
+            or pack.dead * 100 > pack.size * max_unused_percent
+        ):
             raise ArqVerificationError("Unreferenced pack bytes outside kept ranges")
         # Referenced bytes are already authenticated, but the gaps have no blob IDs.
         with (
@@ -648,6 +656,9 @@ def _verify_kept_packs(
                     raise ArqVerificationError("Kept pack differs from source")
             if copy.read(1):
                 raise ArqVerificationError("Kept pack differs from source")
+        # Carry the expected removal accounting into the independent source walk
+        # only after matching the actual destination ranges.
+        actual[name] = expected
 
 
 def verify_backup_set(
@@ -661,18 +672,29 @@ def verify_backup_set(
     strict_storage: bool = False,
     source_root: Path | None = None,
     max_unused_percent: int = 10,
+    max_unused_total: int | None = None,
     jobs: int = DEFAULT_JOBS,
     _planned_packs: tuple[ObjectReader, dict[str, KeptPack]] | None = None,
 ) -> VerificationReport:
     """Strict storage rejects orphans and dead bytes except in proven source copies."""
+    strict_storage = strict_storage or max_unused_total is not None
     verifier = _Verifier(rules or RuleSet(()), strict_storage=strict_storage)
     records_compared = trees_compared = 0
     try:
-        config = PackConfig(max_unused_percent=max_unused_percent)
+        config = PackConfig(
+            max_unused_percent=max_unused_percent, max_unused_total=max_unused_total
+        )
         before = record_inventory_stats(
             target_root, plan_uuid, allow_managed_source=allow_managed_source, include_objects=True
         )
         verifier.run(target_root, plan_uuid, password, allow_managed_source, progress, jobs)
+        if (
+            max_unused_total is not None
+            and verifier.dead_pack_bytes * 100 > verifier.packed_bytes * max_unused_total
+        ):
+            raise ArqVerificationError("Output exceeds total unused pack budget")
+        if _planned_packs is not None and verifier.dead_packs.keys() != _planned_packs[1].keys():
+            raise ArqVerificationError("Unexpected set of packs with dead bytes")
         if verifier.dead_packs:
             if _planned_packs is not None:
                 # The publishing rewrite retains its source versions for final revalidation.
@@ -714,6 +736,7 @@ def verify_backup_set(
                     password=password,
                     progress=progress,
                     kept_packs=verifier.dead_packs,
+                    allow_removed=max_unused_total is not None,
                 )
                 records_compared = result.records_compared
                 trees_compared = result.trees_compared
@@ -766,6 +789,7 @@ def check_fresh(
     password: str | None = None,
     progress: ProgressCallback | None = None,
     max_unused_percent: int = 10,
+    max_unused_total: int | None = None,
     jobs: int = DEFAULT_JOBS,
 ) -> VerificationReport:
     """Complete cutover gate. Raise on inventory, replacement or equivalence failure."""
@@ -778,6 +802,7 @@ def check_fresh(
         progress=progress,
         strict_storage=True,
         max_unused_percent=max_unused_percent,
+        max_unused_total=max_unused_total,
         jobs=jobs,
         source_root=source_root,
     )

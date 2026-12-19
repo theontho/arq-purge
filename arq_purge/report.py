@@ -165,6 +165,31 @@ class FolderRewriteReport:
 
 
 @dataclass(frozen=True, slots=True)
+class PackBucket:
+    through_percent: int
+    packs: int
+    stored_bytes: int
+    dead_bytes: int
+
+    def to_json_object(self) -> JsonObject:
+        return {
+            "through_percent": self.through_percent,
+            "packs": self.packs,
+            "stored_bytes": self.stored_bytes,
+            "dead_bytes": self.dead_bytes,
+        }
+
+    @classmethod
+    def from_json_object(cls, obj: JsonObject) -> PackBucket:
+        return cls(
+            require_uint(obj.get("through_percent")),
+            require_uint(obj.get("packs")),
+            require_uint(obj.get("stored_bytes")),
+            require_uint(obj.get("dead_bytes")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class PackMigrationReport:
     source_pack_files_referenced: int
     output_blob_packs: int
@@ -186,6 +211,10 @@ class PackMigrationReport:
     buffered_copy_bytes: int = 0
     kept_packed_blobs: int = 0
     reused_trees: int = 0
+    max_unused_total: int | None = None
+    kept_removed_bytes: int = 0
+    packs_with_removals: int = 0
+    dead_fraction_histogram: tuple[PackBucket, ...] = ()
 
     def to_json_object(self) -> JsonObject:
         return {
@@ -201,6 +230,10 @@ class PackMigrationReport:
             "source_pack_files_referenced": self.source_pack_files_referenced,
             "tree_dedup_hits": self.tree_dedup_hits,
             "max_unused_percent": self.max_unused_percent,
+            "max_unused_total": self.max_unused_total,
+            "kept_removed_bytes": self.kept_removed_bytes,
+            "packs_with_removals": self.packs_with_removals,
+            "dead_fraction_histogram": [b.to_json_object() for b in self.dead_fraction_histogram],
             "kept_packs": self.kept_packs,
             "kept_pack_bytes": self.kept_pack_bytes,
             "kept_dead_bytes": self.kept_dead_bytes,
@@ -249,6 +282,15 @@ class PackMigrationReport:
                 _require_field(obj, "tree_rewrite_cache_hits"), "tree_rewrite_cache_hits"
             ),
             max_unused_percent=require_uint(obj.get("max_unused_percent", 0), "max_unused_percent"),
+            max_unused_total=None
+            if obj.get("max_unused_total") is None
+            else require_uint(obj["max_unused_total"]),
+            kept_removed_bytes=require_uint(obj.get("kept_removed_bytes", 0)),
+            packs_with_removals=require_uint(obj.get("packs_with_removals", 0)),
+            dead_fraction_histogram=tuple(
+                PackBucket.from_json_object(require_object(b))
+                for b in require_list(obj.get("dead_fraction_histogram", []))
+            ),
             kept_packs=require_uint(obj.get("kept_packs", 0), "kept_packs"),
             kept_pack_bytes=require_uint(obj.get("kept_pack_bytes", 0), "kept_pack_bytes"),
             kept_dead_bytes=require_uint(obj.get("kept_dead_bytes", 0), "kept_dead_bytes"),

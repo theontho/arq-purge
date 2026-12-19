@@ -68,10 +68,15 @@ class PackConfig:
     max_arq_restore_offset_or_length: int = 1_000_000_000
     copy_mode: Literal["copy", "hardlink"] = "copy"
     max_unused_percent: int = 10
+    max_unused_total: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.max_unused_percent) is not int or not 0 <= self.max_unused_percent <= 100:
             raise ArqFormatError("Invalid maximum unused percentage")
+        if self.max_unused_total is not None and (
+            type(self.max_unused_total) is not int or not 0 <= self.max_unused_total <= 100
+        ):
+            raise ArqFormatError("Invalid maximum total unused percentage")
         if (
             min(
                 self.blob_pack_target_bytes,
@@ -95,6 +100,8 @@ class KeptPack:
     size: int
     dead: int
     ranges: list[tuple[int, int]]
+    removed_bytes: int = 0
+    shared: frozenset[BlobLoc] = frozenset()
 
 
 class PackWriter:
@@ -649,6 +656,8 @@ class BlobMigrator:
         kept_bytes = sum(pack.size for pack in self.kept.values())
         return PackMigrationReport(
             max_unused_percent=self.config.max_unused_percent,
+            max_unused_total=self.config.max_unused_total,
+            kept_removed_bytes=sum(pack.removed_bytes for pack in self.kept.values()),
             kept_packs=len(self.kept),
             kept_pack_bytes=kept_bytes,
             kept_dead_bytes=sum(pack.dead for pack in self.kept.values()),

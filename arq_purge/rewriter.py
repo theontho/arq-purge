@@ -28,7 +28,7 @@ from .model import (
     PathParts,
     Tree,
 )
-from .packing import plan_packs
+from .packing import PackDiagnostics, plan_packs
 from .removals import (
     Authorizations,
     ProtectionConflict,
@@ -302,6 +302,7 @@ class _Rewriter:
             blobs.reader,
             rules,
             kept_packs=blobs.kept,
+            allow_removed=options.pack_config.max_unused_total is not None,
             descendants=options.removed_report_descendants,
             max_depth=options.max_tree_depth,
         )
@@ -402,6 +403,7 @@ class _Rewriter:
         )
 
     def node(self, node: Node, path: LogicalPath, removals: _Removals) -> Node:
+        self.audit.retained(node)
         loc = node.tree_blob_loc
         size, count = node.item_size, node.contained_files_count
         if loc is not None:
@@ -665,14 +667,16 @@ def rewrite_backup_set_detailed(
     )
     error_warnings: set[str] = set()
     _preflight(inventory, rules)
-    source_stored_bytes = sum(
-        size
-        for _, size in object_file_sizes(
-            source_root / plan_uuid,
-            inventory.additional_unpacked_dirs,
-            allow_managed_source=options.allow_managed_source,
-        )
-    )
+    diagnostics = PackDiagnostics({})
+    source_stored_bytes = 0
+    for path, size in object_file_sizes(
+        source_root / plan_uuid,
+        inventory.additional_unpacked_dirs,
+        allow_managed_source=options.allow_managed_source,
+    ):
+        source_stored_bytes += size
+        if path.name.endswith(".pack"):
+            diagnostics.sizes["/" + path.relative_to(source_root).as_posix()] = size
     staging = None
     if not options.dry_run:
         assert output_root is not None
@@ -709,7 +713,12 @@ def rewrite_backup_set_detailed(
                 )
                 blobs.reader.progress = ProgressTracker(progress, "rewrite", total)
             blobs.kept = plan_packs(
-                blobs.reader, inventory, rules, options.pack_config, options.max_tree_depth
+                blobs.reader,
+                inventory,
+                rules,
+                options.pack_config,
+                options.max_tree_depth,
+                diagnostics,
             )
             rewrite = _Rewriter(blobs, rules, options)
             with rewrite.pipeline:
@@ -719,6 +728,7 @@ def rewrite_backup_set_detailed(
                 )
             if rewrite.conflicts:
                 raise ProtectionConflicts(tuple(rewrite.conflicts.values()))
+            rewrite.audit.check_accounting()
             blobs.finalize()
         except RecursionError as exc:
             raise ArqFormatError("Tree exceeds safe recursion depth") from exc
@@ -729,7 +739,24 @@ def rewrite_backup_set_detailed(
             RuleHitStat(rule.raw_pattern, rewrite.removals.hits[rule], rewrite.removals.sizes[rule])
             for rule in rules.rules
         )
-        stats = blobs.stats()
+        stats = replace(
+            blobs.stats(),
+            packs_with_removals=diagnostics.packs_with_removals,
+            dead_fraction_histogram=tuple(diagnostics.histogram),
+        )
+        if not diagnostics.complete:
+            blobs.warnings.add("Source pack histogram incomplete: unknown or ambiguous references")
+        if stats.kept_removed_bytes:
+            blobs.warnings.add(
+                f"Removed data retained as unreferenced bytes in reused packs "
+                f"({stats.kept_removed_bytes:,} bytes). Omit --max-unused-total to prevent this."
+            )
+        packed = stats.migrated_packed_bytes + stats.output_tree_bytes + stats.kept_pack_bytes
+        if (
+            stats.max_unused_total is not None
+            and stats.kept_dead_bytes * 100 > packed * stats.max_unused_total
+        ):
+            raise ArqSafetyError("Output exceeds total unused pack budget")
         reader = blobs.reader
         if stats.kept_dead_bytes:
             blobs.warnings.add(
@@ -767,11 +794,11 @@ def rewrite_backup_set_detailed(
                 progress=progress,
                 strict_storage=True,
                 max_unused_percent=options.pack_config.max_unused_percent,
+                max_unused_total=options.pack_config.max_unused_total,
                 jobs=options.jobs,
                 _planned_packs=(reader, dead_packs),
             )
             assert_verified(verification)
-            dead_packs.clear()
             if staged_stats != record_inventory_stats(
                 staging, plan_uuid, allow_managed_source=False, include_objects=True
             ):
@@ -784,7 +811,10 @@ def rewrite_backup_set_detailed(
                 password=password,
                 allow_managed_source=options.allow_managed_source,
                 progress=progress,
+                kept_packs=dead_packs,
+                allow_removed=stats.max_unused_total is not None,
             )
+            dead_packs.clear()
             verification = _with_equivalence(
                 verification, equivalence.records_compared, equivalence.trees_compared
             )
@@ -808,10 +838,7 @@ def rewrite_backup_set_detailed(
             pack_migration=stats,
             source_stored_bytes=source_stored_bytes,
             source_referenced_bytes=reader.referenced_bytes,
-            output_stored_bytes=stats.migrated_packed_bytes
-            + stats.migrated_unpacked_bytes
-            + stats.output_tree_bytes
-            + stats.kept_pack_bytes,
+            output_stored_bytes=packed + stats.migrated_unpacked_bytes,
             rule_hits=hits,
             verification=verification,
             warnings=warnings,

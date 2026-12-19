@@ -90,20 +90,46 @@ of compressed blobs. Large LZ4 and gzip decodes run one at a time.
 
 ## Partial repacking
 
-Use the same `--max-unused-percent N` (integer 0–100, default 10) for dry run,
-apply, `check-fresh` and strict `verify`. The limit applies **per pack**, including
-at equality. Use `0` to discard all unreferenced bytes. Otherwise the output may
-retain pre-existing gaps, which can contain data from old, unreferenced objects.
-Packs touched by a removal (even a shared reference) are always re-packed or
-discarded. Moving a blob also forces re-packing the tree packs referring to it,
-up to the snapshot roots. When a dropped record cannot be inspected, no packs
-are reused. Unchanged trees keep their original blob bytes even if relocated.
+Repeat the same limits for dry run, apply, `check-fresh` and strict `verify`.
+`--max-unused-percent N` (integer 0–100, default 10) caps the unused fraction of
+**each** copied pack. By default, packs touched by a removal (even a shared
+reference) are re-packed or discarded. Other packs can retain pre-existing gaps
+containing old data. Use `--max-unused-percent 0` to discard all gaps.
 
-Strict verification rejects orphans and new gaps. To accept existing gaps it
-needs `--source-root SNAP` and the reviewed rules: the same source pack must be
-eligible, have the same referenced ranges, and match byte for byte. Target-only
-strict verification rejects **all** gaps. The normal non-strict check after Arq
-has resumed still measures rather than rejects dead bytes.
+**`--max-unused-total N` (integer 0–100, off unless specified) allows removed
+data to remain recoverable in copied packs.** No removed-only blob may be
+referenced by an output record or tree. If a retained owner uses the exact same
+blob descriptor, its range is live, not removed. The manifest and CLI warn when
+removed bytes are retained. `pack_migration.kept_removed_bytes` counts unique
+stored bytes of removed-only blobs, including trees, ACLs and xattrs. It is a
+subset of `kept_dead_bytes`, which also includes pre-existing gaps.
+
+Both caps apply, including at equality. For example, `--max-unused-percent 20
+--max-unused-total 5` allows up to 20% dead bytes in any copied pack and 5%
+across **all output pack bytes** (including new packs, excluding unpacked
+objects and metadata). `--max-unused-total 0` allows no dead bytes. After the
+per-pack and safety checks, the planner re-packs the highest dead fractions
+first, breaking ties by source path. Moving a blob forces re-packing the tree
+packs referring to it, up to the snapshot roots. The planner counts only packed
+live data, ACLs, xattrs and trees in kept packs toward its live-byte estimate:
+new trees may shrink or deduplicate, so the actual fraction may be lower. It
+checks the limit again against output sizes. When a dropped record cannot be
+inspected, no packs are reused.
+
+The dry-run summary and `pack_migration.dead_fraction_histogram` show the
+source packs referenced by retained or removed nodes, before re-packing. For
+each nonempty bucket, `through_percent` is the inclusive upper bound (0, 1, 5,
+10, 25, 50, 75, 100); counts and stored/dead bytes are not cumulative. A source
+range used by a retained path counts as live here even if it will move. A pack
+used only by removed nodes is entirely dead and discarded. `packs_with_removals`
+counts packs touched by removed nodes, including shared ranges.
+
+Strict verification rejects orphans and new gaps. To accept any gap it needs
+`--source-root SNAP` and the reviewed rules: the same source pack must be
+eligible, have the same live ranges, and match byte for byte. `verify
+--max-unused-total N` implies `--strict-storage`. Target-only strict verification
+rejects **all** gaps. The normal non-strict check after Arq has resumed still
+measures rather than rejects dead bytes.
 
 In the manifest, `migrated_packed_bytes` plus `output_tree_bytes` counts newly
 packed bytes. `kept_pack_bytes` includes `kept_dead_bytes`; add kept and unpacked

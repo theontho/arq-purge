@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from arq_purge import rewriter, storage
-from arq_purge.blobs import ObjectReader, PackConfig, PackWriter
+from arq_purge.blobs import KeptPack, ObjectReader, PackConfig, PackWriter
 from arq_purge.compare import EquivalenceResult, compare_with_source
 from arq_purge.crypto import Arq7KeySet, compute_blob_identifier, encrypt_arqo
 from arq_purge.errors import (
@@ -444,6 +444,8 @@ def test_inventory_change_before_publish(
         password: str | None = None,
         allow_managed_source: bool = False,
         progress: ProgressCallback | None = None,
+        kept_packs: dict[str, KeptPack] | None = None,
+        allow_removed: bool = False,
     ) -> EquivalenceResult:
         result = original_compare(
             source_root,
@@ -453,6 +455,8 @@ def test_inventory_change_before_publish(
             password=password,
             allow_managed_source=allow_managed_source,
             progress=progress,
+            kept_packs=kept_packs,
+            allow_removed=allow_removed,
         )
         if mutation == "add":
             record.with_name("new.backuprecord").write_bytes(record.read_bytes())
@@ -495,6 +499,8 @@ def test_source_pack_change_before_publish(tmp_path: Path, monkeypatch: pytest.M
         password: str | None = None,
         allow_managed_source: bool = False,
         progress: ProgressCallback | None = None,
+        kept_packs: dict[str, KeptPack] | None = None,
+        allow_removed: bool = False,
     ) -> EquivalenceResult:
         result = original_compare(
             source_root,
@@ -504,6 +510,8 @@ def test_source_pack_change_before_publish(tmp_path: Path, monkeypatch: pytest.M
             password=password,
             allow_managed_source=allow_managed_source,
             progress=progress,
+            kept_packs=kept_packs,
+            allow_removed=allow_removed,
         )
         pack = next((source / "plan" / "blobpacks").rglob("*.pack"))
         pack.write_bytes(pack.read_bytes())

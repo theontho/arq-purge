@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import TYPE_CHECKING
 from unicodedata import normalize
 
@@ -10,6 +13,7 @@ from .blobs import KeptPack, ObjectReader, PackConfig, PhysicalKey
 from .errors import ArqFormatError, ArqSafetyError
 from .format import decode_tree, require_str
 from .model import BlobLoc, Node
+from .report import PackBucket
 from .rules import LogicalPath, PathIds, RuleSet
 from .storage import PACK_NAMESPACES, validate_storage_rel_path
 
@@ -39,12 +43,68 @@ def removed_storage_key(reader: ObjectReader, loc: BlobLoc) -> str | None:
     return key
 
 
+@dataclass(slots=True)
+class PackDiagnostics:
+    sizes: dict[str, int]
+    packs_with_removals: int = 0
+    histogram: list[PackBucket] = field(default_factory=list)
+    complete: bool = False
+
+    def collect(self, packs: dict[str, KeptPack], removed: dict[str, set[BlobLoc]]) -> None:
+        counts: Counter[int] = Counter()
+        stored: Counter[int] = Counter()
+        unused: Counter[int] = Counter()
+        self.packs_with_removals = len(removed)
+        self.complete = True
+        for name in packs.keys() | removed.keys():
+            if name in packs:
+                size, dead = packs[name].size, packs[name].dead
+            elif name in self.sizes:
+                size = dead = self.sizes[name]
+            else:
+                self.complete = False
+                continue
+            upper = next(n for n in (0, 1, 5, 10, 25, 50, 75, 100) if dead * 100 <= size * n)
+            counts[upper] += 1
+            stored[upper] += size
+            unused[upper] += dead
+        self.histogram = [PackBucket(n, counts[n], stored[n], unused[n]) for n in sorted(counts)]
+
+
+def removed_bytes(name: str, pack: KeptPack, removed: set[BlobLoc]) -> int:
+    """Count unique removed-only stored bytes; no partial overlaps are safe."""
+    total = previous_end = 0
+    for loc in sorted(removed, key=lambda item: item.offset):
+        start, end = loc.offset, loc.offset + loc.length
+        if (
+            loc.relative_path != name
+            or not loc.is_packed
+            or not 0 < loc.length <= 1_000_000_000
+            or not previous_end <= start <= 1_000_000_000
+            or end > pack.size
+        ):
+            raise ArqSafetyError("Invalid or overlapping removed pack range")
+        previous_end = end
+        index = bisect_left(pack.ranges, (start, start))
+        if loc in pack.shared:
+            if index == len(pack.ranges) or pack.ranges[index] != (start, end):
+                raise ArqSafetyError("Shared object outside live ranges")
+        elif (index and pack.ranges[index - 1][1] > start) or (
+            index < len(pack.ranges) and pack.ranges[index][0] < end
+        ):
+            raise ArqSafetyError("Removed object overlaps live pack range")
+        else:
+            total += loc.length
+    return total
+
+
 def plan_packs(
     reader: ObjectReader,
     inventory: Inventory,
     rules: RuleSet,
     config: PackConfig,
     max_depth: int = 256,
+    diagnostics: PackDiagnostics | None = None,
 ) -> dict[str, KeptPack]:
     """Collect disjoint ranges and file dependencies, not decoded trees or file contents.
 
@@ -57,7 +117,10 @@ def plan_packs(
         return {}
     parents: dict[str, set[str]] = defaultdict(set)
     moved: set[str] = set()
-    removed: set[str] = set()
+    removed: dict[str, set[BlobLoc]] = defaultdict(set)
+    live_packs: set[str] = set()
+    removed_trees: dict[str, set[tuple[int, int]]] = defaultdict(set)
+    trees: set[PhysicalKey] = set()
     seen: set[tuple[PhysicalKey, int | None]] = set()
     paths = PathIds()
     limit = config.max_arq_restore_offset_or_length
@@ -68,11 +131,16 @@ def plan_packs(
             if loc is None:
                 continue
             if dropping:
-                removed_key = removed_storage_key(reader, loc)
-                if removed_key is None:
+                if removed_storage_key(reader, loc) is None:
                     return False
                 if loc.is_packed:
-                    removed.add(removed_key)
+                    name = require_str(loc.relative_path)
+                    # Even with the budget off, record the pack name for stats and alias checks.
+                    items = removed[name]
+                    if config.max_unused_total is not None:
+                        items.add(loc)
+                    if loc is tree and (name, loc.offset, loc.length) not in reader.claims:
+                        removed_trees[name].add((loc.offset, loc.offset + loc.length))
                 continue
             if not loc.is_packed and loc is not tree:
                 continue
@@ -80,8 +148,12 @@ def plan_packs(
             if loc.is_packed:
                 if name not in reader.ranges:
                     reader.checked_length(loc)
-                else:
-                    reader.claim(loc)
+                identity = reader.claim(loc)
+                live_packs.add(name)
+                if name in removed_trees:
+                    removed_trees[name].discard((loc.offset, loc.offset + loc.length))
+                if loc is tree and config.max_unused_total is not None:
+                    trees.add(identity)
                 if max(loc.offset, loc.length) > limit:
                     moved.add(name)
             if parent is not None and parent != name:
@@ -102,7 +174,7 @@ def plan_packs(
                 or rules.match(child_path.absolute, child_path.relative, is_dir=child.is_tree)
                 is not None
             )
-            if drop:
+            if drop and not dropping:
                 moved.add(owner)
             if not visit(child, child_path, owner, drop):
                 return False
@@ -119,27 +191,84 @@ def plan_packs(
                 # We cannot identify which packs an invalid removed path might alias.
                 return {}
     reader.validate_ranges()
+    aliases: dict[str, set[str]] = defaultdict(set)
+    for name in removed:
+        aliases[storage_name_key(name)].add(name)
+    for name in reader.ranges:
+        key_name = storage_name_key(name)
+        if key_name in aliases:
+            aliases[key_name].add(name)
     candidates: dict[str, KeptPack] = {}
-    for name, ranges in reader.ranges.items():
+    tree_bytes: Counter[str] = Counter()
+    for key in trees:
+        tree_bytes[key[0]] += reader.claims[key].length
+    live_bytes = 0
+    for name, claims in reader.ranges.items():
         size = reader.pack_version(name)[2]
-        dead = size - sum(end - start for start, end in ranges)
-        if ranges and ranges[-1][1] > size:
+        if claims and claims[-1][1] > size:
             raise ArqFormatError("Object outside file bounds")
+        # Reading a removed directory also claims its tree. Do not count that
+        # range as live unless another retained owner actually uses it.
+        dropped = removed_trees.get(name)
+        ranges = [r for r in claims if r not in dropped] if dropped else claims
+        used = sum(end - start for start, end in ranges)
+        dead = size - used
+        live_bytes += used
+        pack = KeptPack(size, dead, ranges)
+        touched = aliases.get(storage_name_key(name))
         if (
-            storage_name_key(name) in removed
+            name not in live_packs
             or not name.endswith(".pack")
             or name in reader.multilinked
             or dead * 100 > size * config.max_unused_percent
+            or (touched and (config.max_unused_total is None or touched != {name}))
         ):
             moved.add(name)
-        else:
-            candidates[name] = KeptPack(size, dead, ranges)
-    pending = list(moved)
-    while pending:
-        name = pending.pop()
-        candidates.pop(name, None)
-        for parent in parents.get(name, ()):
-            if parent not in moved:
-                moved.add(parent)
-                pending.append(parent)
+        elif touched:
+            shared = frozenset(
+                loc
+                for loc in removed[name]
+                if (not dropped or (loc.offset, loc.offset + loc.length) not in dropped)
+                and reader.claims.get((name, loc.offset, loc.length)) == loc
+            )
+            pack = KeptPack(size, dead, ranges, shared=shared)
+            try:
+                count = removed_bytes(name, pack, removed[name])
+            except ArqSafetyError:
+                moved.add(name)
+            else:
+                pack = KeptPack(size, dead, ranges, count, shared)
+        candidates[name] = pack
+    if diagnostics is not None:
+        diagnostics.collect(candidates, removed)
+
+    unused = sum(pack.dead for pack in candidates.values())
+
+    def invalidate(pending: list[str]) -> None:
+        nonlocal unused, live_bytes
+        while pending:
+            name = pending.pop()
+            discarded = candidates.pop(name, None)
+            if discarded is not None:
+                unused -= discarded.dead
+                # Rewritten trees can shrink or deduplicate. Only count unchanged
+                # trees and packed data, ACLs and xattrs toward the live floor.
+                live_bytes -= tree_bytes[name]
+            for parent in parents.get(name, ()):
+                if parent not in moved:
+                    moved.add(parent)
+                    pending.append(parent)
+
+    invalidate(list(moved))
+    budget = config.max_unused_total
+    if budget is not None:
+        worst = sorted(
+            (-Fraction(p.dead, p.size), name) for name, p in candidates.items() if p.dead
+        )
+        for _, name in worst:
+            if unused * 100 <= (live_bytes + unused) * budget:
+                break
+            if name not in moved:
+                moved.add(name)
+                invalidate([name])
     return candidates

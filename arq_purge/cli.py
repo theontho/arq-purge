@@ -71,6 +71,10 @@ def _ns_int(ns: argparse.Namespace, name: str) -> int:
     return value
 
 
+def _max_unused_total(ns: argparse.Namespace) -> int | None:
+    return None if ns.max_unused_total is None else _ns_int(ns, "max_unused_total")
+
+
 def _ns_str_list(ns: argparse.Namespace, name: str) -> list[str]:
     value: object = getattr(ns, name)
     if value is None:
@@ -300,6 +304,14 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Maximum percentage of unused bytes in an unchanged source pack (default 10)",
         )
         command.add_argument(
+            "--max-unused-total",
+            type=int,
+            choices=range(101),
+            metavar="PERCENT",
+            help="Allow unreferenced removed data within a total packed-byte budget (0-100, "
+            "default off); per-pack limit still applies; implies --strict-storage on verify",
+        )
+        command.add_argument(
             "--progress", action="store_true", help="Print progress to stderr every five seconds"
         )
 
@@ -494,6 +506,13 @@ def _print_manifest(manifest: PurgeManifest, *, as_json: bool) -> None:
         f"new pack bytes: {pm.migrated_packed_bytes + pm.output_tree_bytes}; "
         f"reused trees: {pm.reused_trees}"
     )
+    if manifest.mode == "dry_run":
+        print(f"Source pack dead fractions (packs with removals: {pm.packs_with_removals})")
+        for bucket in pm.dead_fraction_histogram:
+            print(
+                f"  through {bucket.through_percent}%: packs={bucket.packs} "
+                f"stored_bytes={bucket.stored_bytes} dead_bytes={bucket.dead_bytes}"
+            )
     for folder in manifest.folders:
         before = folder.logical_bytes_before
         status = "DROPPED" if folder.dropped else f"{folder.records_rewritten} rewritten"
@@ -508,8 +527,6 @@ def _print_manifest(manifest: PurgeManifest, *, as_json: bool) -> None:
             f"(records={v.records_checked}, trees={v.trees_checked}, "
             f"blobs={v.blobs_checked}, orphans={v.orphan_files_found})"
         )
-    for warning in manifest.warnings:
-        print(f"Warning: {warning}", file=sys.stderr)
 
 
 def _print_verification(report: VerificationReport, *, as_json: bool) -> None:
@@ -596,7 +613,9 @@ def _cmd_rewrite(ns: argparse.Namespace) -> int:
         read_data=not trees_only,
         publish_mode="group-readable" if _ns_bool(ns, "group_readable") else "private",
         pack_config=PackConfig(
-            copy_mode=copy_mode, max_unused_percent=_ns_int(ns, "max_unused_percent")
+            copy_mode=copy_mode,
+            max_unused_percent=_ns_int(ns, "max_unused_percent"),
+            max_unused_total=_max_unused_total(ns),
         ),
         removed_report_descendants=descendants,
         collect_removed_paths=report_path is not None,
@@ -633,6 +652,8 @@ def _cmd_rewrite(ns: argparse.Namespace) -> int:
             )
         raise
     manifest = result.manifest
+    for warning in manifest.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
     if report_path is not None:
         try:
             validate_manifest_path(report_path, source_root, output_root)
@@ -692,6 +713,7 @@ def _cmd_verify(ns: argparse.Namespace) -> int:
                 progress=progress,
                 jobs=_ns_int(ns, "jobs"),
                 max_unused_percent=_ns_int(ns, "max_unused_percent"),
+                max_unused_total=_max_unused_total(ns),
             )
         return verify_backup_set(
             target_root,
@@ -702,6 +724,7 @@ def _cmd_verify(ns: argparse.Namespace) -> int:
             strict_storage=_ns_bool(ns, "strict_storage"),
             jobs=_ns_int(ns, "jobs"),
             max_unused_percent=_ns_int(ns, "max_unused_percent"),
+            max_unused_total=_max_unused_total(ns),
             source_root=Path(source_str) if source_str is not None else None,
         )
 
