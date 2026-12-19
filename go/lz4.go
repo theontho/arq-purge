@@ -22,6 +22,10 @@ func decompressLZ4(raw []byte, limit int) ([]byte, error) {
 		}
 		return nil, nil
 	}
+	// A raw LZ4 block cannot expand by more than 255 times.
+	if size/255 > len(src) {
+		return nil, errors.New("oversize LZ4 block")
+	}
 	// Both nibbles use the same variable-length extension when saturated.
 	length := func(n byte) (int, bool) {
 		total := int(n)
@@ -58,7 +62,7 @@ func decompressLZ4(raw []byte, limit int) ([]byte, error) {
 			}
 			return dst, nil
 		}
-		// LZ4_decompress_safe requires the last match to start at least 12
+		// The LZ4 block format requires the last match to start at least 12
 		// bytes before the output end and leave at least five final literals.
 		if len(src) < 2 || size-written < 12 {
 			return nil, errors.New("invalid LZ4 match position")

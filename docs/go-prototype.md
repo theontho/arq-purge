@@ -16,8 +16,11 @@ the spelling of reported paths. Go's pinned `x/text` uses Unicode 15 tables;
 Python with Unicode 16 or later (17 here) can normalize or case-fold newer
 characters differently, changing matches or sibling collision detection.
 
-The Go LZ4 decoder deliberately rejects zero match offsets. The Python
-binding tested here (liblz4 1.11.1) accepts some such invalid blocks.
+The Go LZ4 decoder deliberately rejects zero match offsets and enforces the
+LZ4 block format's end-of-block rules. The Python binding tested here
+(liblz4 1.11.1) accepts some invalid blocks in both cases. For example,
+Python returns 32 bytes for `00000020ee6162636465666768696a6b6c6d6e080000`,
+but Go rejects it because the last match leaves no final literals.
 
 ## Not implemented
 
