@@ -50,8 +50,13 @@ def test_expected_set_per_generation() -> None:
     rules = vp.PurgeRules(PATTERNS, ROOT)
     gen1 = vp.expected_set(STORED, VOLATILE, 1, rules)
     assert gen1.kept == {
-        "/src/node_modules", "/src/p/q/out/y.o", "/Library/Caches.txt", "/changed", "/gen1-only",
-        "/tool/CACHEDIR.TAG", "/tool/cache.bin",
+        "/src/node_modules",
+        "/src/p/q/out/y.o",
+        "/Library/Caches.txt",
+        "/changed",
+        "/gen1-only",
+        "/tool/CACHEDIR.TAG",
+        "/tool/cache.bin",
     }
     assert gen1.removed == {
         "/src/p/node_modules/a.js": "node_modules/",
@@ -92,13 +97,16 @@ def test_compare_classifies_mismatches() -> None:
     }
     result = vp.compare(expected, listing, rules)
     assert result.counts == {
-        "removed but expected kept": 4, "kept but expected removed": 1, "other": 2,
+        "removed but expected kept": 4,
+        "kept but expected removed": 1,
+        "other": 2,
     }
     # The file named like a directory-only rule is attributed to that rule.
     assert result.examples["removed but expected kept", "node_modules/"] == ["/src/node_modules"]
     assert result.examples["removed but expected kept", vp.NO_RULE] == ["/Library/Caches.txt"]
     assert result.examples["removed but expected kept", vp.NO_RULE_CACHEDIR] == [
-        "/tool/CACHEDIR.TAG", "/tool/cache.bin",
+        "/tool/CACHEDIR.TAG",
+        "/tool/cache.bin",
     ]
     assert result.examples["kept but expected removed", "*.log"] == ["/a.log"]
     assert result.examples["other", "directory where a file is expected"] == ["/changed"]
