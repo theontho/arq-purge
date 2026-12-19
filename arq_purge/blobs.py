@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from itertools import pairwise
@@ -52,8 +52,11 @@ class PackConfig:
     tree_pack_target_bytes: int = 64 * 1024 * 1024
     max_arq_restore_offset_or_length: int = 1_000_000_000
     copy_mode: Literal["copy", "hardlink"] = "copy"
+    max_unused_percent: int = 10
 
     def __post_init__(self) -> None:
+        if type(self.max_unused_percent) is not int or not 0 <= self.max_unused_percent <= 100:
+            raise ArqFormatError("Invalid maximum unused percentage")
         if (
             min(
                 self.blob_pack_target_bytes,
@@ -70,6 +73,13 @@ class PackConfig:
     def validate_source_access(self, *, allow_managed_source: bool) -> None:
         if allow_managed_source and self.copy_mode == "hardlink":
             raise ArqSafetyError("Hardlinks are prohibited with managed-source access")
+
+
+@dataclass(frozen=True, slots=True)
+class KeptPack:
+    size: int
+    dead: int
+    ranges: list[tuple[int, int]]
 
 
 class PackWriter:
@@ -173,6 +183,10 @@ class ObjectReader:
         self._file_versions: dict[str, tuple[int, ...]] = {}
         # Explicit hardlink mode legitimately bumps the source inode's ctime and link count.
         self.relinked: set[str] = set()
+        self.multilinked: set[str] = set()
+
+    def pack_version(self, path: str) -> tuple[int, ...]:
+        return self._file_versions[path]
 
     def claim(self, loc: BlobLoc) -> PhysicalKey:
         path = require_str(loc.relative_path)
@@ -230,6 +244,8 @@ class ObjectReader:
         else:
             self._fds.move_to_end(path)
             info = os.fstat(fd)
+        if loc.is_packed and info.st_nlink > 1:
+            self.multilinked.add(path)
         version = file_version(info)
         previous = self._file_versions.setdefault(path, version)
         if path in self.relinked:
@@ -291,6 +307,30 @@ class ObjectReader:
         return len(self._file_versions)
 
 
+def _copy_pack(source: BinaryIO, target: BinaryIO, size: int) -> int:
+    """Return bytes transferred by the kernel (not necessarily cloned)."""
+    copied = 0
+    if hasattr(os, "copy_file_range"):
+        while copied < size:
+            try:
+                count = os.copy_file_range(
+                    source.fileno(), target.fileno(), min(size - copied, 1 << 30)
+                )
+            except OSError:
+                break
+            if not count:
+                break
+            copied += count
+    remaining = size - copied
+    while remaining:
+        chunk = source.read(min(remaining, 1024 * 1024))
+        if not chunk:
+            raise ArqSafetyError("Truncated source pack during copy")
+        target.write(chunk)
+        remaining -= len(chunk)
+    return copied
+
+
 class BlobMigrator:
     def __init__(
         self,
@@ -324,6 +364,10 @@ class BlobMigrator:
         self._trees = PackWriter(staging_root, plan_uuid, "treepacks", pack_config)
         self._migrated: dict[PhysicalKey, tuple[BlobLoc, int]] = {}
         self._written: dict[tuple[str, bool, CompressionType], BlobLoc] = {}
+        self.kept: dict[str, KeptPack] = {}
+        self._kernel_bytes = 0
+        self._kept_blobs = 0
+        self._reused_trees: set[PhysicalKey] = set()
         self._unpacked_bytes = 0
         self._unpacked_count = 0
         self.tree_rewrite_cache_hits = 0
@@ -338,7 +382,8 @@ class BlobMigrator:
     def migrate_with_size(self, loc: BlobLoc) -> tuple[BlobLoc, int]:
         key = self.reader.claim(loc)
         if key in self._migrated:
-            return self._migrated[key]
+            previous, length = self._migrated[key]
+            return (previous if loc.is_packed else loc), length
         raw = None
         decoded_size = 0
         if self.read_data:
@@ -351,7 +396,10 @@ class BlobMigrator:
                 )
         else:
             size = self.reader.checked_length(loc)
-        if loc.is_packed:
+        if key[0] in self.kept:
+            result = loc
+            self._kept_blobs += 1
+        elif loc.is_packed:
             writer = self._large if loc.is_large_pack else self._normal
             path, offset, length = writer.count(size) if raw is None else writer.append(raw)
             result = replace(loc, relative_path=path, offset=offset, length=length)
@@ -374,30 +422,42 @@ class BlobMigrator:
                     self.reader.relinked.add(key[0])
             self._unpacked_bytes += size
             self._unpacked_count += 1
-            result = replace(loc, offset=0, length=size)
+            # Unpacked offsets and lengths are ignored; preserve their wire values.
+            result = loc
         self._migrated[key] = (result, decoded_size)
         if self.reader.progress is not None:
-            self.reader.progress.blobs = len(self._migrated)
+            self.reader.progress.blobs = len(self._migrated) - self._kept_blobs
         return result, decoded_size
 
-    def write_tree(
-        self,
-        tree_plaintext: bytes,
-        tree_blob_id: str,
-        *,
-        stretch_encryption_key: bool,
-        compression_type: CompressionType = 2,
-    ) -> BlobLoc:
-        """stretch_encryption_key is copied from the source tree location (always true in
-        real Arq 7 sets); arq_restore ignores it but the Arq app may not."""
-        key = (tree_blob_id, stretch_encryption_key, compression_type)
+    def write_tree(self, source: BlobLoc, rewritten: bytes | None) -> BlobLoc:
+        """None means no change to the encoded tree, even if its pack must move."""
+        if rewritten is None:
+            identity = self.reader.claim(source)
+            self._reused_trees.add(identity)
+            if not source.is_packed:
+                return self.migrate(source)
+            if identity[0] in self.kept:
+                return source
+            tree_blob_id = source.blob_identifier
+        else:
+            if source.relative_path in self.kept:
+                raise ArqSafetyError("Changed tree in a kept pack")
+            tree_blob_id = self.reader.identifier(rewritten)
+        key = (tree_blob_id, source.stretch_encryption_key, source.compression_type)
         if key in self._written:
             self._dedup_hits += 1
             return self._written[key]
-        raw = compress_arq(tree_plaintext, compression_type)
-        if self.reader.keyset:
-            raw = encrypt_arqo(raw, self.reader.keyset)
-        path, offset, length = self._trees.append(raw)
+        if rewritten is None:
+            # Relocate the verified ciphertext without compressing or encrypting it again.
+            if self.root is None:
+                path, offset, length = self._trees.count(source.length)
+            else:
+                path, offset, length = self._trees.append(self.reader.read(source)[0])
+        else:
+            raw = compress_arq(rewritten, source.compression_type)
+            if self.reader.keyset:
+                raw = encrypt_arqo(raw, self.reader.keyset)
+            path, offset, length = self._trees.append(raw)
         result = BlobLoc(
             tree_blob_id,
             True,
@@ -405,8 +465,8 @@ class BlobMigrator:
             path,
             offset,
             length,
-            stretch_encryption_key,
-            compression_type,
+            source.stretch_encryption_key,
+            source.compression_type,
         )
         self._written[key] = result
         if self.reader.progress is not None:
@@ -414,12 +474,22 @@ class BlobMigrator:
         return result
 
     def stats(self) -> PackMigrationReport:
+        counts = Counter(name.split("/", 3)[2] for name in self.kept)
+        kept_bytes = sum(pack.size for pack in self.kept.values())
         return PackMigrationReport(
+            max_unused_percent=self.config.max_unused_percent,
+            kept_packs=len(self.kept),
+            kept_pack_bytes=kept_bytes,
+            kept_dead_bytes=sum(pack.dead for pack in self.kept.values()),
+            copy_file_range_bytes=self._kernel_bytes,
+            buffered_copy_bytes=kept_bytes - self._kernel_bytes if self.root is not None else 0,
+            kept_packed_blobs=self._kept_blobs,
+            reused_trees=len(self._reused_trees),
             source_pack_files_referenced=len(self.reader.ranges),
-            output_blob_packs=self._normal.pack_count,
-            output_large_blob_packs=self._large.pack_count,
-            output_tree_packs=self._trees.pack_count,
-            migrated_packed_blobs=len(self._migrated) - self._unpacked_count,
+            output_blob_packs=self._normal.pack_count + counts["blobpacks"],
+            output_large_blob_packs=self._large.pack_count + counts["largeblobpacks"],
+            output_tree_packs=self._trees.pack_count + counts["treepacks"],
+            migrated_packed_blobs=len(self._migrated) - self._unpacked_count - self._kept_blobs,
             migrated_packed_bytes=self._normal.total_bytes + self._large.total_bytes,
             migrated_unpacked_blobs=self._unpacked_count,
             migrated_unpacked_bytes=self._unpacked_bytes,
@@ -433,6 +503,25 @@ class BlobMigrator:
         self.reader.validate_ranges()
         for writer in (self._normal, self._large, self._trees):
             writer.finalize()
+        if self.root is not None:
+            for name, pack in self.kept.items():
+                parts = validate_storage_rel_path(
+                    name, self.reader.plan, namespaces=PACK_NAMESPACES
+                )
+                directory = staged_directory(self.root, parts[:-1])
+                with (
+                    open_regular_file(
+                        self.reader.root.joinpath(*parts),
+                        allow_managed_source=self.reader.allow_managed,
+                    ) as src,
+                    atomic_writer(directory / parts[-1]) as dest,
+                ):
+                    if file_version(os.fstat(src.fileno())) != self.reader.pack_version(name):
+                        raise ArqSafetyError("Source object changed before copy")
+                    self._kernel_bytes += _copy_pack(src, dest, pack.size)
+                    dest.flush()
+                    if os.fstat(dest.fileno()).st_size != pack.size:
+                        raise ArqSafetyError("Invalid copied pack size")
 
     def abort(self) -> None:
         for writer in (self._normal, self._large, self._trees):

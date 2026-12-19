@@ -270,16 +270,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--strict-storage",
         action="store_true",
         default=False,
-        help=(
-            "Also fail on orphan files and dead bytes inside packs (arq-purge output "
-            "must have none; sets Arq has written to normally contain some)"
-        ),
+        help=("Reject orphans and dead pack bytes except in verified copies from --source-root"),
     )
     _add_rule_args(verify_p)
     _add_password_args(verify_p)
     verify_p.add_argument("--json", action="store_true", default=False)
 
     for command in (rewrite_p, verify_p, fresh):
+        command.add_argument(
+            "--max-unused-percent",
+            type=int,
+            default=10,
+            choices=range(101),
+            metavar="0-100",
+            help="Maximum percentage of unused bytes in an unchanged source pack (default 10)",
+        )
         command.add_argument(
             "--progress", action="store_true", help="Print progress to stderr every five seconds"
         )
@@ -470,6 +475,11 @@ def _print_manifest(manifest: PurgeManifest, *, as_json: bool) -> None:
         f"{pm.output_tree_packs} tree packs, "
         f"{pm.migrated_unpacked_blobs} unpacked blobs"
     )
+    print(
+        f"Kept {pm.kept_packs} packs ({pm.kept_pack_bytes} bytes, {pm.kept_dead_bytes} unused); "
+        f"new pack bytes: {pm.migrated_packed_bytes + pm.output_tree_bytes}; "
+        f"reused trees: {pm.reused_trees}"
+    )
     for folder in manifest.folders:
         before = folder.logical_bytes_before
         status = "DROPPED" if folder.dropped else f"{folder.records_rewritten} rewritten"
@@ -570,7 +580,9 @@ def _cmd_rewrite(ns: argparse.Namespace) -> int:
         dry_run=not apply_mode,
         read_data=not trees_only,
         publish_mode="group-readable" if _ns_bool(ns, "group_readable") else "private",
-        pack_config=PackConfig(copy_mode=copy_mode),
+        pack_config=PackConfig(
+            copy_mode=copy_mode, max_unused_percent=_ns_int(ns, "max_unused_percent")
+        ),
         removed_report_descendants=descendants,
         collect_removed_paths=report_path is not None,
     )
@@ -663,6 +675,7 @@ def _cmd_verify(ns: argparse.Namespace) -> int:
                 rules,
                 password=password,
                 progress=progress,
+                max_unused_percent=_ns_int(ns, "max_unused_percent"),
             )
         return verify_backup_set(
             target_root,
@@ -671,6 +684,7 @@ def _cmd_verify(ns: argparse.Namespace) -> int:
             rules=rules,
             progress=progress,
             strict_storage=_ns_bool(ns, "strict_storage"),
+            max_unused_percent=_ns_int(ns, "max_unused_percent"),
             source_root=Path(source_str) if source_str is not None else None,
         )
 

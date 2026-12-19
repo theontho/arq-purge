@@ -9,7 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .blobs import ObjectReader, PhysicalKey
+from .blobs import KeptPack, ObjectReader, PackConfig, PhysicalKey
 from .crypto import Arq7KeySet
 from .errors import (
     ArqFormatError,
@@ -43,6 +43,7 @@ from .model import (
     Node,
     PathParts,
 )
+from .packing import plan_packs
 from .removals import Authorizations, ProtectionCheck, ProtectionConflict, RemovalAudit
 from .report import ProgressCallback, ProgressTracker, VerificationReport
 from .rules import LogicalPath, PathIds, RuleSet, component_key, parse_posix_parts, same_components
@@ -474,6 +475,7 @@ class _Verifier:
         self.rules = rules
         self.strict_storage = strict_storage
         self.dead_pack_bytes = 0
+        self.dead_packs: dict[str, KeptPack] = {}
         self.errors: list[str] = []
         self.records = self.packs = self.unpacked = self.excluded = self.orphans = 0
         self.active: set[PhysicalKey] = set()
@@ -548,11 +550,9 @@ class _Verifier:
             # Claims are disjoint, deduplicated and individually checked in bounds.
             dead = size - sum(end - start for start, end in reader.ranges[relative])
             if dead:
-                # Arq itself never rewrites partly-used packs, so Arq-written sets
-                # legitimately contain dead bytes; only arq-purge output must have none.
                 self.dead_pack_bytes += dead
                 if self.strict_storage:
-                    self.errors.append("Unreferenced pack bytes")
+                    self.dead_packs[relative] = KeptPack(size, dead, reader.ranges[relative])
         if any(key[0] not in seen for key in reader.claims):
             self.errors.append("Object missing from destination inventory")
 
@@ -608,6 +608,30 @@ class _Verifier:
                     reader.progress.record_done()
 
 
+def _verify_kept_packs(
+    target_root: Path,
+    source: ObjectReader,
+    planned: dict[str, KeptPack],
+    actual: dict[str, KeptPack],
+    max_unused_percent: int,
+) -> None:
+    for name, pack in actual.items():
+        if planned.get(name) != pack or pack.dead * 100 > pack.size * max_unused_percent:
+            raise ArqVerificationError("Unreferenced pack bytes outside kept ranges")
+        # Referenced bytes are already authenticated, but the gaps have no blob IDs.
+        with (
+            open_regular_file(
+                source.root / name[1:], allow_managed_source=source.allow_managed
+            ) as original,
+            open_regular_file(target_root / name[1:]) as copy,
+        ):
+            while chunk := original.read(1024 * 1024):
+                if copy.read(len(chunk)) != chunk:
+                    raise ArqVerificationError("Kept pack differs from source")
+            if copy.read(1):
+                raise ArqVerificationError("Kept pack differs from source")
+
+
 def verify_backup_set(
     target_root: Path,
     plan_uuid: str,
@@ -618,17 +642,45 @@ def verify_backup_set(
     progress: ProgressCallback | None = None,
     strict_storage: bool = False,
     source_root: Path | None = None,
+    max_unused_percent: int = 10,
+    _planned_packs: tuple[ObjectReader, dict[str, KeptPack]] | None = None,
 ) -> VerificationReport:
-    """strict_storage: also fail on orphan files and dead pack bytes. arq-purge uses it for
-    its own output; sets Arq has written to normally contain both (Arq removes only wholly
-    unreferenced objects, and skips cleanup entirely after any backup error)."""
+    """Strict storage rejects orphans and dead bytes except in proven source copies."""
     verifier = _Verifier(rules or RuleSet(()), strict_storage=strict_storage)
     records_compared = trees_compared = 0
     try:
+        config = PackConfig(max_unused_percent=max_unused_percent)
         before = record_inventory_stats(
             target_root, plan_uuid, allow_managed_source=allow_managed_source, include_objects=True
         )
         verifier.run(target_root, plan_uuid, password, allow_managed_source, progress)
+        if verifier.dead_packs:
+            if _planned_packs is not None:
+                # The publishing rewrite retains its source versions for final revalidation.
+                _verify_kept_packs(
+                    target_root, *_planned_packs, verifier.dead_packs, max_unused_percent
+                )
+            elif source_root is not None:
+                inventory = read_inventory(
+                    source_root, plan_uuid, password, dropped=verifier.rules.drop_folder_uuids
+                )
+                with closing(
+                    ObjectReader(
+                        source_root,
+                        plan_uuid,
+                        inventory.config,
+                        inventory.keyset,
+                        additional_unpacked_dirs=inventory.additional_unpacked_dirs,
+                    )
+                ) as reader:
+                    planned = plan_packs(reader, inventory, verifier.rules, config)
+                    _verify_kept_packs(
+                        target_root, reader, planned, verifier.dead_packs, max_unused_percent
+                    )
+                    reader.revalidate()
+                del planned, reader
+            else:
+                verifier.errors.append("Unreferenced pack bytes")
         if source_root is not None and not (
             verifier.errors or verifier.excluded or (verifier.orphans and strict_storage)
         ):
@@ -642,6 +694,7 @@ def verify_backup_set(
                     verifier.rules,
                     password=password,
                     progress=progress,
+                    kept_packs=verifier.dead_packs,
                 )
                 records_compared = result.records_compared
                 trees_compared = result.trees_compared
@@ -693,6 +746,7 @@ def check_fresh(
     *,
     password: str | None = None,
     progress: ProgressCallback | None = None,
+    max_unused_percent: int = 10,
 ) -> VerificationReport:
     """Complete cutover gate. Raise on inventory, replacement or equivalence failure."""
     check_distinct_roots_and_live_inventory(source_root, live_root, new_root, plan_uuid)
@@ -703,6 +757,7 @@ def check_fresh(
         password=password,
         progress=progress,
         strict_storage=True,
+        max_unused_percent=max_unused_percent,
         source_root=source_root,
     )
     assert_verified(report)

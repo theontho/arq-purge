@@ -28,6 +28,7 @@ from .model import (
     PathParts,
     Tree,
 )
+from .packing import plan_packs
 from .removals import (
     Authorizations,
     ProtectionConflict,
@@ -297,6 +298,7 @@ class _Rewriter:
         self.audit = RemovalAudit(
             blobs.reader,
             rules,
+            kept_packs=blobs.kept,
             descendants=options.removed_report_descendants,
             max_depth=options.max_tree_depth,
         )
@@ -425,7 +427,8 @@ class _Rewriter:
             if cached.rewritten_totals is not None:
                 size, count = cached.rewritten_totals
                 removals.merge(cached.removals)
-            loc = cached.location
+            if cached.location.is_packed:
+                loc = cached.location
             self.last_subtree = cached
         data = tuple(self.blobs.migrate_with_size(item) for item in node.data_blob_locs)
         if self.options.read_data:
@@ -478,13 +481,7 @@ class _Rewriter:
         original = _totals(source)
         self.check_totals(original, stored)
         tree = Tree(source.version, tuple(children))
-        data = encode_tree(tree)
-        location = self.blobs.write_tree(
-            data,
-            self.blobs.reader.identifier(data),
-            stretch_encryption_key=source_loc.stretch_encryption_key,
-            compression_type=source_loc.compression_type,
-        )
+        location = self.blobs.write_tree(source_loc, None if tree == source else encode_tree(tree))
         return _Subtree(
             location,
             _totals(tree) if removals.hits else None,
@@ -676,7 +673,6 @@ def rewrite_backup_set_detailed(
             additional_unpacked_dirs=inventory.additional_unpacked_dirs,
             allow_managed_source=options.allow_managed_source,
         )
-        rewrite = _Rewriter(blobs, rules, options)
         if staging is not None:
             staged_directory(staging, (plan_uuid, "backupfolders"))
             for parts in inventory.history_dirs:
@@ -696,6 +692,10 @@ def rewrite_backup_set_detailed(
                     f.total for f in inventory.folders if not rules.should_drop_folder(f.uuid)
                 )
                 blobs.reader.progress = ProgressTracker(progress, "rewrite", total)
+            blobs.kept = plan_packs(
+                blobs.reader, inventory, rules, options.pack_config, options.max_tree_depth
+            )
+            rewrite = _Rewriter(blobs, rules, options)
             folders = tuple(
                 rewrite.folder(folder, inventory, error_warnings) for folder in inventory.folders
             )
@@ -713,6 +713,11 @@ def rewrite_backup_set_detailed(
         )
         stats = blobs.stats()
         reader = blobs.reader
+        if stats.kept_dead_bytes:
+            blobs.warnings.add(
+                f"Unreferenced old data stays in reused packs ({stats.kept_dead_bytes:,} bytes). "
+                "Use --max-unused-percent 0 to reclaim all unreferenced space."
+            )
         warnings = tuple(sorted(blobs.warnings | error_warnings))
         removed_paths = rewrite.removed_paths()
         combined = Authorizations()
@@ -721,8 +726,8 @@ def rewrite_backup_set_detailed(
         allowed_roots = tuple(sorted(combined.allowed))
         bypassed = tuple(sorted({path for paths in combined.bypassed.values() for path in paths}))
         pending = rewrite.pending
-        # Only file versions are needed for final revalidation. Release the tree and
-        # migration indexes before the independent verification passes build theirs.
+        # Retain only the source versions and the ranges needed to prove dead bytes.
+        dead_packs = {name: pack for name, pack in blobs.kept.items() if pack.dead}
         reader.claims.clear()
         reader.ranges.clear()
         del rewrite, blobs
@@ -743,8 +748,11 @@ def rewrite_backup_set_detailed(
                 rules=rules,
                 progress=progress,
                 strict_storage=True,
+                max_unused_percent=options.pack_config.max_unused_percent,
+                _planned_packs=(reader, dead_packs),
             )
             assert_verified(verification)
+            dead_packs.clear()
             if staged_stats != record_inventory_stats(
                 staging, plan_uuid, allow_managed_source=False, include_objects=True
             ):
@@ -783,7 +791,8 @@ def rewrite_backup_set_detailed(
             source_referenced_bytes=reader.referenced_bytes,
             output_stored_bytes=stats.migrated_packed_bytes
             + stats.migrated_unpacked_bytes
-            + stats.output_tree_bytes,
+            + stats.output_tree_bytes
+            + stats.kept_pack_bytes,
             rule_hits=hits,
             verification=verification,
             warnings=warnings,
@@ -819,6 +828,7 @@ def _with_equivalence(report: VerificationReport, records: int, trees: int) -> V
         unpacked_files_checked=report.unpacked_files_checked,
         excluded_paths_found=report.excluded_paths_found,
         orphan_files_found=report.orphan_files_found,
+        unreferenced_pack_bytes=report.unreferenced_pack_bytes,
         errors=report.errors,
         source_records_compared=records,
         source_trees_compared=trees,

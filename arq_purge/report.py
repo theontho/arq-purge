@@ -178,6 +178,14 @@ class PackMigrationReport:
     output_tree_bytes: int
     tree_rewrite_cache_hits: int
     tree_dedup_hits: int
+    max_unused_percent: int = 0
+    kept_packs: int = 0
+    kept_pack_bytes: int = 0
+    kept_dead_bytes: int = 0
+    copy_file_range_bytes: int = 0
+    buffered_copy_bytes: int = 0
+    kept_packed_blobs: int = 0
+    reused_trees: int = 0
 
     def to_json_object(self) -> JsonObject:
         return {
@@ -192,6 +200,14 @@ class PackMigrationReport:
             "output_trees_written": self.output_trees_written,
             "source_pack_files_referenced": self.source_pack_files_referenced,
             "tree_dedup_hits": self.tree_dedup_hits,
+            "max_unused_percent": self.max_unused_percent,
+            "kept_packs": self.kept_packs,
+            "kept_pack_bytes": self.kept_pack_bytes,
+            "kept_dead_bytes": self.kept_dead_bytes,
+            "copy_file_range_bytes": self.copy_file_range_bytes,
+            "buffered_copy_bytes": self.buffered_copy_bytes,
+            "kept_packed_blobs": self.kept_packed_blobs,
+            "reused_trees": self.reused_trees,
             "tree_rewrite_cache_hits": self.tree_rewrite_cache_hits,
         }
 
@@ -232,6 +248,18 @@ class PackMigrationReport:
             tree_rewrite_cache_hits=require_uint(
                 _require_field(obj, "tree_rewrite_cache_hits"), "tree_rewrite_cache_hits"
             ),
+            max_unused_percent=require_uint(obj.get("max_unused_percent", 0), "max_unused_percent"),
+            kept_packs=require_uint(obj.get("kept_packs", 0), "kept_packs"),
+            kept_pack_bytes=require_uint(obj.get("kept_pack_bytes", 0), "kept_pack_bytes"),
+            kept_dead_bytes=require_uint(obj.get("kept_dead_bytes", 0), "kept_dead_bytes"),
+            copy_file_range_bytes=require_uint(
+                obj.get("copy_file_range_bytes", 0), "copy_file_range_bytes"
+            ),
+            buffered_copy_bytes=require_uint(
+                obj.get("buffered_copy_bytes", 0), "buffered_copy_bytes"
+            ),
+            kept_packed_blobs=require_uint(obj.get("kept_packed_blobs", 0), "kept_packed_blobs"),
+            reused_trees=require_uint(obj.get("reused_trees", 0), "reused_trees"),
             tree_dedup_hits=require_uint(_require_field(obj, "tree_dedup_hits"), "tree_dedup_hits"),
         )
 

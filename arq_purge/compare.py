@@ -9,6 +9,7 @@ ACL and xattr blob identifiers; and the output contains nothing the source did n
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -162,10 +163,12 @@ def compare_inventories(
     source_reader: ObjectReader,
     output_reader: ObjectReader,
     rules: RuleSet,
+    *,
+    kept_packs: Iterable[str] = (),
 ) -> EquivalenceResult:
     if source.metadata != output.metadata:
         raise ArqVerificationError("Plan metadata or keyset changed")
-    audit = RemovalAudit(source_reader, rules)
+    audit = RemovalAudit(source_reader, rules, kept_packs=kept_packs)
     comparer = _Comparer(rules, source_reader, output_reader, audit)
     remaining = {folder.uuid: folder for folder in output.folders}
     records = 0
@@ -221,6 +224,7 @@ def compare_with_source(
     password: str | None = None,
     allow_managed_source: bool = False,
     progress: ProgressCallback | None = None,
+    kept_packs: Iterable[str] = (),
 ) -> EquivalenceResult:
     """Compare metadata and trees; run destination verification separately for data bytes."""
     source = read_inventory(
@@ -257,4 +261,6 @@ def compare_with_source(
             source_reader.progress = output_reader.progress = ProgressTracker(
                 progress, "compare", total
             )
-        return compare_inventories(source, output, source_reader, output_reader, rules)
+        return compare_inventories(
+            source, output, source_reader, output_reader, rules, kept_packs=kept_packs
+        )

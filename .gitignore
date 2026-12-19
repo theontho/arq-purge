@@ -10,3 +10,7 @@ __pycache__/
 rules/*test*-rules.txt
 rules/*test*-protected.txt
 rules/local-*.txt
+# benchmark run artifacts (results are summarized in bench/RESULTS.md)
+bench/*.DONE
+bench/run.log
+bench/results.jsonl

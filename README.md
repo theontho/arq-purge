@@ -14,7 +14,8 @@
 
 ## How it works
 
-- **It never modifies the source set.** It reads an Arq 7 backup set from a quiescent copy or filesystem snapshot. It writes a **new, separate set** with the same plan UUID, folder UUIDs and keyset, containing the snapshots with the matched paths removed. Kept data is re-packed so that freed space is actually reclaimed.
+- **It never modifies the source set.** It reads an Arq 7 backup set from a quiescent copy or filesystem snapshot. It writes a **new, separate set** with the same plan UUID, folder UUIDs and keyset, containing the snapshots with the matched paths removed.
+- **Packs touched by a removal are re-packed or discarded.** By default, other packs can be copied unchanged if at most 10% of each pack is unused. This can retain old, unreferenced data from snapshots Arq already deleted. Use `--max-unused-percent 0` to reclaim all unreferenced space. Repeat the same threshold for dry run, apply, `check-fresh` and strict `verify` with `--source-root`.
 - **Dry run is the default.** A dry run reports what would be removed (`--removed-report`, optionally with every removed descendant) and how much storage would be freed. `--apply` writes the new set into a fresh output directory.
 - **The output is verified before it is published.** Every written object is checked:
   - decrypted and its hash checked;

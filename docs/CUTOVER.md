@@ -75,6 +75,31 @@ as a rewrite source or write output there; Arq's own agent directory is always r
 12. Only after validation, verification and restores succeed, retire the moved-aside
     original. Purged history is then permanently lost.
 
+## Partial repacking
+
+Use the same `--max-unused-percent N` (integer 0–100, default 10) for dry run,
+apply, `check-fresh` and strict `verify`. The limit applies **per pack**, including
+at equality. Use `0` to discard all unreferenced bytes. Otherwise the output may
+retain pre-existing gaps, which can contain data from old, unreferenced objects.
+Packs touched by a removal (even a shared reference) are always re-packed or
+discarded. Moving a blob also forces re-packing the tree packs referring to it,
+up to the snapshot roots. When a dropped record cannot be inspected, no packs
+are reused. Unchanged trees keep their original blob bytes even if relocated.
+
+Strict verification rejects orphans and new gaps. To accept existing gaps it
+needs `--source-root SNAP` and the reviewed rules: the same source pack must be
+eligible, have the same referenced ranges, and match byte for byte. Target-only
+strict verification rejects **all** gaps. The normal non-strict check after Arq
+has resumed still measures rather than rejects dead bytes.
+
+In the manifest, `migrated_packed_bytes` plus `output_tree_bytes` counts newly
+packed bytes. `kept_pack_bytes` includes `kept_dead_bytes`; add kept and unpacked
+bytes to new pack bytes for total object storage. Kept packs are independent
+copies, never hardlinks. On apply, `copy_file_range_bytes` counts kernel copies
+(which may or may not share storage) and `buffered_copy_bytes` counts ordinary
+copies. These are not measurements of physical disk writes. Allow space for the
+whole output even if little is re-packed.
+
 ## Choosing rules
 
 Review even the conservative core, especially VM disks and build outputs. The separate

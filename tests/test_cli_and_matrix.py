@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from arq_purge import storage
-from arq_purge.blobs import ObjectReader
+from arq_purge.blobs import ObjectReader, PackConfig
 from arq_purge.cli import main
 from arq_purge.errors import ArqSafetyError, ArqVerificationError
 from arq_purge.format import decode_tree, parse_json_strict, require_list, require_object
@@ -922,7 +922,8 @@ def test_check_fresh_managed_live_root(
         DEFAULT_PLAN_UUID,
         RuleSet.from_patterns(["node_modules/"]),
         output_root=stale,
-        options=RewriteOptions(dry_run=False),
+        # Keep target-only strict verification independent of the stale source.
+        options=RewriteOptions(dry_run=False, pack_config=PackConfig(max_unused_percent=0)),
     )
     assert verify_backup_set(stale, DEFAULT_PLAN_UUID, strict_storage=True).passed
     storage.check_distinct_roots_and_live_inventory(snap, live, stale, DEFAULT_PLAN_UUID)
