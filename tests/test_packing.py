@@ -15,6 +15,7 @@ from arq_purge.blobs import KeptPack, ObjectReader, PackConfig
 from arq_purge.cli import main
 from arq_purge.errors import ArqSafetyError
 from arq_purge.format import decode_tree, encode_backup_record, encode_tree
+from arq_purge.packing import PackDiagnostics, plan_packs
 from arq_purge.report import PurgeManifest
 from arq_purge.rewriter import RewriteOptions, rewrite_backup_set
 from arq_purge.rules import RuleSet
@@ -222,18 +223,32 @@ def test_rule_removed_reference_forces_repack(tmp_path: Path, descriptor: str) -
         record.write_bytes(
             encode_backup_record(replace(doc, node=replace(doc.node, tree_blob_loc=updated)))
         )
-    result = rewrite_backup_set(
-        source, "plan", RuleSet.from_patterns(["duplicate"]), output_root=out, options=APPLY
-    )
+    rules = RuleSet.from_patterns(["duplicate"])
+    result = rewrite_backup_set(source, "plan", rules, output_root=out, options=APPLY)
     assert result.pack_migration.kept_packs == 0
     assert result.pack_migration.migrated_packed_bytes == 90
     assert not (out / pack).exists()
     assert result.folders[0].files_removed == 1
-    if descriptor != "shared":
-        budget = RewriteOptions(pack_config=PackConfig(max_unused_total=100))
-        dry = rewrite_backup_set(
-            source, "plan", RuleSet.from_patterns(["duplicate"]), options=budget
+    if descriptor == "double-slash":
+        assert any(
+            "Source pack histogram incomplete (diagnostic only)" in w for w in result.warnings
         )
+
+    config = PackConfig(max_unused_total=100)
+    if descriptor == "shared":
+        kept_out = tmp_path / "kept"
+        kept_result = rewrite_backup_set(
+            source, "plan", rules, output_root=kept_out, options=replace(APPLY, pack_config=config)
+        )
+        assert kept_result.verification is not None
+        assert kept_result.verification.passed
+        assert kept_result.folders[0].files_removed == 1
+        assert kept_result.pack_migration.kept_packs == 1
+        assert kept_result.pack_migration.kept_dead_bytes == 10
+        assert kept_result.pack_migration.kept_removed_bytes == 0
+        assert (kept_out / pack).read_bytes() == (source / pack).read_bytes()
+    else:
+        dry = rewrite_backup_set(source, "plan", rules, options=RewriteOptions(pack_config=config))
         assert dry.pack_migration.kept_packs == 0
 
 
@@ -475,6 +490,15 @@ def _interleaved(source: Path, fractions: tuple[int, ...]) -> RuleSet:
     return RuleSet.from_patterns(["junk*"])
 
 
+def test_pack_diagnostics_counts_distinct_removal_names() -> None:
+    name = "/plan/blobpacks/00/Café.pack"
+    alias = "/plan/blobpacks/00/CAFE\u0301.PACK"
+    other = "/plan/blobpacks/00/other.pack"
+    diagnostics = PackDiagnostics({name: 10, other: 20})
+    diagnostics.collect({}, {name: set(), alias: set(), other: set()})
+    assert diagnostics.packs_with_removals == 2
+
+
 def test_interleaved_budget_benchmark(tmp_path: Path) -> None:
     source = tmp_path / "source"
     rules = _interleaved(source, (1, 3, 5, 7, 9))
@@ -600,6 +624,102 @@ def test_independent_removed_accounting(tmp_path: Path, monkeypatch: pytest.Monk
     assert not (tmp_path / "unsafe").exists()
 
 
+def test_removal_audit_requires_retained_shared_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    pack = _with_gap(source)
+    config = PackConfig(max_unused_total=100)
+    inventory = read_inventory(source, "plan", None)
+    with closing(ObjectReader(source, "plan", inventory.config, None)) as reader:
+        planned = plan_packs(reader, inventory, RuleSet.from_patterns(["duplicate"]), config)
+    assert planned["/" + pack.as_posix()].shared
+    # The plan assumes "keep" is retained, but neither owner survives the actual rules.
+    monkeypatch.setattr(rewriter, "plan_packs", lambda *args: planned)
+    with pytest.raises(ArqSafetyError, match="Missing retained owner of a shared object"):
+        rewrite_backup_set(
+            source,
+            "plan",
+            RuleSet.from_patterns(["keep", "duplicate"]),
+            output_root=out,
+            options=replace(APPLY, pack_config=config),
+        )
+    assert not out.exists()
+
+
+def test_verify_rejects_missing_planned_dead_pack(tmp_path: Path) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    _with_gap(source)
+    inventory = read_inventory(source, "plan", None)
+    with closing(ObjectReader(source, "plan", inventory.config, None)) as reader:
+        planned = plan_packs(reader, inventory, RULES, PackConfig(max_unused_total=100))
+        dead_packs = {name: pack for name, pack in planned.items() if pack.dead}
+        assert len(dead_packs) == 1
+        # A stricter rewrite leaves no packs with dead bytes at all.
+        clean = rewrite_backup_set(
+            source,
+            "plan",
+            RULES,
+            output_root=out,
+            options=replace(APPLY, pack_config=PackConfig(max_unused_total=0)),
+        )
+        assert clean.verification is not None
+        assert clean.verification.passed
+        assert clean.verification.unreferenced_pack_bytes == 0
+        report = verify_backup_set(
+            out, "plan", max_unused_total=100, _planned_packs=(reader, dead_packs)
+        )
+    assert not report.passed
+    assert report.errors == ("Unexpected set of packs with dead bytes",)
+
+
+def test_rewrite_rechecks_unused_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "source"
+    pack = _with_gap(source)
+    bad_plan = {"/" + pack.as_posix(): KeptPack(100, 10, [(0, 90)])}
+    monkeypatch.setattr(rewriter, "plan_packs", lambda *args: bad_plan)
+    # Dry runs cannot rely on staged output verification to catch an over-budget plan.
+    options = RewriteOptions(pack_config=PackConfig(max_unused_total=0))
+    with pytest.raises(ArqSafetyError, match="Output exceeds total unused pack budget"):
+        rewrite_backup_set(source, "plan", RULES, options=options)
+
+
+def test_budget_estimate_is_conservative_when_moved_trees_deduplicate(tmp_path: Path) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    common = SyntheticFileSpec(b"k" * 90, compression=0)
+    removed = SyntheticFileSpec(b"junk", storage="standardobjects")
+    base = _folder(SyntheticDirSpec((("keep", common), ("remove", removed))))
+    other = _folder(SyntheticDirSpec((("keep", common),)), "other")
+    build_synthetic_backup(
+        source, SyntheticBackupSpec((base, other), plan_uuid="plan", is_encrypted=False)
+    )
+    (pack,) = (source / "plan/blobpacks").rglob("*.pack")
+    with pack.open("ab") as stream:
+        stream.write(b"g" * 10)
+    # The two roots share a moved pack and become identical after removal. The
+    # estimate cannot rely on either root's source length: only 90 live data
+    # bytes and 10 gap bytes count toward its packed size.
+    config = PackConfig(max_unused_total=10)
+    result = rewrite_backup_set(
+        source, "plan", RULES, output_root=out, options=replace(APPLY, pack_config=config)
+    )
+    stats = result.pack_migration
+    assert stats.tree_dedup_hits == stats.output_trees_written == 1
+    assert result.verification is not None
+    assert result.verification.passed
+    assert result.verification.unreferenced_pack_bytes == stats.kept_dead_bytes == 10
+    estimated_packed = 100
+    actual_packed = sum(p.stat().st_size for p in out.rglob("*.pack"))
+    assert actual_packed > estimated_packed
+    estimated_unused = stats.kept_dead_bytes * 100 / estimated_packed
+    assert stats.kept_dead_bytes * 100 / actual_packed < 9 < estimated_unused == 10
+    stricter = RewriteOptions(pack_config=replace(config, max_unused_total=9))
+    assert (
+        rewrite_backup_set(source, "plan", RULES, options=stricter).pack_migration.kept_dead_bytes
+        == 0
+    )
+
+
 def test_shared_and_removed_only_ranges(tmp_path: Path) -> None:
     source, out = tmp_path / "source", tmp_path / "out"
     common = SyntheticFileSpec(b"k" * 90, compression=0)
@@ -641,6 +761,48 @@ def test_shared_and_removed_only_ranges(tmp_path: Path) -> None:
     assert last.dead_bytes == last.stored_bytes > 50
     assert verify_backup_set(
         out, "plan", rules=rules, source_root=source, max_unused_total=100
+    ).passed
+
+
+@pytest.mark.parametrize("remove_first", [True, False])
+def test_shared_removed_tree_is_live_in_both_visit_orders(
+    tmp_path: Path, *, remove_first: bool
+) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    shared = SyntheticDirSpec((("file", SyntheticFileSpec(b"shared")),))
+    children = (("remove", shared), ("keep", shared))
+    root = SyntheticDirSpec(children if remove_first else children[::-1])
+    build_synthetic_backup(
+        source,
+        SyntheticBackupSpec(
+            (_folder(root),),
+            plan_uuid="plan",
+            is_encrypted=False,
+            pack_config=PackConfig(tree_pack_target_bytes=1),
+        ),
+    )
+    inventory = read_inventory(source, "plan", None)
+    (doc,) = inventory.folders[0].records.values()
+    loc = doc.node.tree_blob_loc
+    assert loc is not None
+    with closing(ObjectReader(source, "plan", inventory.config, None)) as reader:
+        ((first_name, first), (_, second)) = decode_tree(reader.plaintext(loc)).children
+    assert first_name == ("remove" if remove_first else "keep")
+    assert first.tree_blob_loc == second.tree_blob_loc
+    assert first.tree_blob_loc is not None
+    assert first.tree_blob_loc.relative_path is not None
+    pack = Path(first.tree_blob_loc.relative_path[1:])
+    # Also exercise independent source verification for this kept tree pack.
+    with (source / pack).open("ab") as stream:
+        stream.write(b"g")
+    options = replace(APPLY, pack_config=PackConfig(max_unused_total=100))
+    result = rewrite_backup_set(source, "plan", RULES, output_root=out, options=options)
+    assert result.folders[0].dirs_removed == 1
+    assert result.pack_migration.kept_dead_bytes == 1
+    assert result.pack_migration.kept_removed_bytes == 0
+    assert (out / pack).read_bytes() == (source / pack).read_bytes()
+    assert verify_backup_set(
+        out, "plan", rules=RULES, source_root=source, max_unused_total=100
     ).passed
 
 

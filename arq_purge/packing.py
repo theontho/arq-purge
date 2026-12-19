@@ -54,7 +54,7 @@ class PackDiagnostics:
         counts: Counter[int] = Counter()
         stored: Counter[int] = Counter()
         unused: Counter[int] = Counter()
-        self.packs_with_removals = len(removed)
+        self.packs_with_removals = len({storage_name_key(name) for name in removed})
         self.complete = True
         for name in packs.keys() | removed.keys():
             if name in packs:

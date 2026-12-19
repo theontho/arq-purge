@@ -1058,6 +1058,9 @@ def test_dropped_historical_roots_and_unknown_totals(tmp_path: Path) -> None:
     assert unknown.snapshots == 1
     assert unknown.max_item_size is unknown.first_snapshot is None
     assert result.manifest.folders[0].logical_bytes_before is None
+    assert any(
+        "Source pack histogram incomplete (diagnostic only)" in w for w in result.manifest.warnings
+    )
     assert PurgeManifest.from_json_str(result.manifest.to_json_str()) == result.manifest
     protected = RuleSet.from_patterns(
         [], drop_folder_uuids=["folder"], protected_patterns=["secret"]

@@ -745,7 +745,10 @@ def rewrite_backup_set_detailed(
             dead_fraction_histogram=tuple(diagnostics.histogram),
         )
         if not diagnostics.complete:
-            blobs.warnings.add("Source pack histogram incomplete: unknown or ambiguous references")
+            blobs.warnings.add(
+                "Source pack histogram incomplete (diagnostic only): "
+                "some source pack references could not be accounted for."
+            )
         if stats.kept_removed_bytes:
             blobs.warnings.add(
                 f"Removed data retained as unreferenced bytes in reused packs "
