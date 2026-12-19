@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+# run artifacts and ground-truth manifests contain personal paths
+.runs/
+.*-manifests/
+# per-machine test rules generated from rules/purge-rules.txt and rules/protected-paths.txt
+rules/*test*-rules.txt
+rules/*test*-protected.txt
+rules/local-*.txt

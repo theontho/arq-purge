@@ -1,0 +1,27 @@
+# Protect these files or directories, including their descendants.
+/Users/*/Library/Application Support/Firefox
+/Users/*/Library/Application Support/BraveSoftware
+/Users/*/Library/Application Support/TorBrowser-Data
+/Users/*/Library/Application Support/Google/Chrome
+/Users/*/Library/Mozilla
+/Users/*/.claude/projects
+/Users/*/.codex/sessions
+/Users/*/.pi/agent/sessions
+/Users/*/.local/share/opencode
+/Users/*/.gemini
+/Users/*/.copilot
+/Users/*/.cursor
+/Users/*/Library/Application Support/Claude/local-agent-mode-sessions
+/Users/*/Library/Application Support/Code/User
+/Users/*/Library/Application Support/Cursor/User
+/Users/*/Library/Application Support/Antigravity/User
+/Users/*/Library/Application Support/Code/agentSessionData
+/Users/*/.cache/*history*
+/Users/*/Documents
+/Users/*/Desktop
+/Users/*/Pictures
+/Users/*/Movies
+/Users/*/Music
+/Users/*/.ssh
+/Users/*/.gnupg
+Target.sparsebundle

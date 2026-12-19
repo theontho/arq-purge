@@ -1,0 +1,129 @@
+# Cutover runbook: replacing an Arq backup set with its purged copy
+
+Use **copy mode only** (`--copy-mode copy`, the default). It creates a separate set
+with the same plan UUID and keyset. Hardlink mode is unsuitable for cutover or an
+independent rollback copy: it changes source link counts and ctime, and changes to
+ownership, permissions or bytes affect both sets. A read-only snapshot normally
+cannot accept links anyway.
+
+The swap is manual. Arq's local `backupset.db` indexes the old packs. If those packs
+disappear while the cache survives, later backups can reference missing objects.
+
+Set `ARQ_PURGE_MANAGED_ROOTS` (colon-separated absolute paths) to every live Arq
+storage location reachable from the machine running arq-purge, e.g. the NAS path the
+SFTP storage writes to and any SMB mount of it. arq-purge then refuses to read them
+as a rewrite source or write output there; Arq's own agent directory is always refused.
+
+## Procedure
+
+1. **Pause the plan in Arq BEFORE taking the source snapshot** and wait for any
+   active backup or maintenance to finish. Keep the plan paused until cutover.
+   Capture a filesystem snapshot and expose it at an unprotected read-only path
+   `SNAP`. A rewrite of a snapshot cannot see backups added to the live set later.
+2. **Dry-run and audit removal roots.** For example:
+   `arq-purge rewrite --source-root SNAP --plan-uuid U --rules-file rules/purge-rules.txt --dry-run --manifest-out manifest.json --removed-report roots.jsonl --removed-report-descendants`.
+   Keep both new private files outside backup roots. Review every authorization
+   and bypassed path against the descendant report before proceeding.
+   Without `--removed-report-descendants`, the private JSON lines report lists
+   matched removal roots and explicitly dropped folders, largest first.
+   Both modes include supplemental `authorization` rows for acknowledgements
+   not otherwise listed (including error-only paths); these are not file counts.
+   A removed directory loses everything below it. The optional descendant report
+   includes those paths (also for dropped folders) and can be large. Entries
+   distinguish live and deleted files and directories per folder and path;
+   `snapshots` counts records, including equal timestamps. `dropped_folder`
+   entries group records by historical root, not the current folder name.
+   Unsupported dropped records cannot be inspected: protection and descendant
+   reporting refuse them. Without either, their summary uses an unknown path
+   and null sizes and dates. Do not sum overlapping size totals.
+3. **Apply** the same reviewed rules with `--apply --copy-mode copy --output-root NEW`
+   on the same storage, outside the live location. Strict content verification and
+   source equivalence run before publication. Equivalence alone compares metadata
+   and tree contents, not the bytes of referenced data, ACLs or xattrs.
+4. **Stop Arq** (`sudo launchctl bootout system /Library/LaunchDaemons/com.haystacksoftware.arqagent.plist`).
+5. **Mandatory pre-swap gate:** immediately before the swap run
+   `arq-purge check-fresh --source-root SNAP --live-root LIVE --new-root NEW --plan-uuid U --rules-file rules/purge-rules.txt`.
+   Repeat the exact reviewed rules, exclusions, folder drops, case mode, protections
+   and overrides for every gate. Confirm all three printed roots: distinct parents
+   of the plan directories. Keep all sets quiescent. Only names, file sizes and
+   mtimes of records, folders, plan metadata and keyset history are compared
+   between SNAP and LIVE; the managed live root is only listed and statted.
+   NEW gets full strict storage/content verification **and** source equivalence
+   against SNAP. On any failure, **do not swap**; resolve the cause and rebuild
+   from a fresh frozen snapshot if the plan has changed.
+6. Move `LIVE/U` aside (do not delete it) and move `NEW/U` into its place. Fix
+   ownership and permissions for the Arq storage user (defaults: 0700/0600).
+7. **Before restarting Arq or re-enabling the plan**, take a new read-only
+   snapshot of the installed set at an unprotected path `INSTALLED`. Run
+   `arq-purge verify --target-root INSTALLED --source-root SNAP --plan-uuid U --rules-file rules/purge-rules.txt --strict-storage`
+   with the same reviewed options. On failure, keep the plan stopped and roll back.
+8. **Drop the local cache for this plan only**: clear it in Arq or remove
+   `/Library/Application Support/ArqAgent/cache.noindex/backups/<LOCATION_ID>/<PLAN_UUID>`.
+9. Start Arq, resume the plan and run **Back Up and Validate**. Wait for completion.
+10. Take a **fresh ZFS snapshot** of the installed set, or use an unprotected,
+   quiescent read-only mount. Run `arq-purge verify --target-root FRESH --plan-uuid U`.
+   Use a path outside protected locations: `verify` refuses managed paths even
+   for reads. Do not use the pre-cutover snapshot. Restore historical files from
+   several old snapshots in the Arq app.
+11. **Mandatory restore gate:** use Arq to restore `Target.sparsebundle` from
+    the purged set and independently from the original set at the same historical
+    snapshot. Compare relative file inventories and hashes of all restored logical
+    file bytes (including sparse files). Blob checks alone cannot establish correct
+    hole reconstruction. Also test historical browser profiles, AI sessions,
+    Documents and hand-saved history/recovery folders in `~/.cache`, including
+    files no longer present today.
+12. Only after validation, verification and restores succeed, retire the moved-aside
+    original. Purged history is then permanently lost.
+
+## Choosing rules
+
+Review even the conservative core, especially VM disks and build outputs. The separate
+`rules/purge-rules-aggressive.txt` is opt-in via a second `--rules-file`; it can
+remove personal data and credentials. Rules are UTF-8, LF or CRLF, one per line.
+Matching uses NFC copies of components; canonically equivalent names match together,
+but stored names are unchanged. Matching is case-sensitive unless `--case-insensitive`
+is supplied; that mode maps dotted and dotless I to `i` and uses Unicode casefold
+(so e.g. `ß` and `ss` match). `?` consumes one NFC code point in sensitive mode
+and is rejected in insensitive mode; `*` and `**` remain available. Both modes
+reject bracket expressions, bare CR, BOMs (including embedded U+FEFF) and outer
+whitespace on non-comment rules. A removal or override at or below siblings with
+equivalent names aborts, even if the colliding parent directories are retained.
+
+The CLI protects the shipped `rules/protected-paths.txt` by default. Add patterns
+with repeated `--protect-file PATH`; `--no-default-protect` disables only the shipped
+list. Each protection file must have at least one active pattern. These use
+the same glob syntax as exclusions. Protection covers the matching
+path and everything below it. Rewrite and source comparison walk removed trees,
+including dropped folders, to detect protected descendants even without a report.
+Target-only verification cannot detect missing history: supply `--source-root`.
+If a removal conflicts, narrow the rules or explicitly authorize the exact removal
+root, e.g. `--allow-protected-removal '/Users/mac/Documents/x/node_modules'`.
+This repeatable option requires an absolute, wildcard-free path with the exact
+stored spelling, **without** normalization or case folding. It acknowledges the
+root and its protected ancestors. Each independently protected descendant, e.g.
+`Target.sparsebundle` inside that `node_modules`, needs its own acknowledgement
+in addition to the removal root. A second bundle nested inside the first needs
+its own acknowledgement even if the same rule protects both. A continuous
+recursive match such as `/base/**` remains one protection.
+The separate `--allow-protected-removal-pattern`
+accepts globs; **one pattern can authorize many removals, including nested ones**.
+All authorizations apply across snapshots and folders. Review the manifest's
+`allow_protected_removal`, `allow_protected_removal_patterns`, `allowed_removal_roots`
+and `bypassed_protected_paths`, and the report's `allowed_by` and
+`bypassed_protected_paths`.
+
+Protected historical record errors are kept with a warning unless authorized at
+the matching removal ancestor and any independent protected paths. Directory
+errors that could contain anchored protected paths are also protected. Stored
+nodes and other errors can establish a protected descendant, but authorizations
+must use the error's exact spelling. If an error omits its type, a unique stored
+node supplies it. Target-only verification warns rather than rejects when a
+removed descendant could have justified retaining an error. Source comparison
+checks the exact retained list. For a dropped folder, an unresolved conflict
+even in error-only history aborts.
+Python callers supply `protected_patterns` explicitly to `RuleSet.from_patterns`.
+`arq_purge.verify.check_fresh` is the complete Python gate and raises on failure;
+`storage.check_distinct_roots_and_live_inventory` checks only identity and inventory.
+
+The tool works on local filesystems. Cloud storage would require a full download,
+rewrite and re-upload.

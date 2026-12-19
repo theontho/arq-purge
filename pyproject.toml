@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "arq-purge"
+version = "0.1.0a1"
+description = "ALPHA: retroactively purge excluded paths from all snapshots of an Arq 7 backup set (writes a new copy)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "theontho" }]
+requires-python = ">=3.11"
+keywords = ["arq", "backup", "purge", "retroactive", "restic-rewrite"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Archiving :: Backup",
+    "Typing :: Typed",
+]
+dependencies = [
+    "cryptography>=44.0.0",
+    "lz4>=4.3.0",
+]
+
+[project.urls]
+Repository = "https://github.com/theontho/arq-purge"
+
+[project.scripts]
+arq-purge = "arq_purge.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+disallow_any_explicit = true
+disallow_any_generics = true
+no_implicit_reexport = true
+show_error_codes = true
+
+[[tool.mypy.overrides]]
+module = ["lz4", "lz4.*"]
+ignore_missing_imports = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W", "I", "UP", "B", "SIM", "ANN", "C4", "RUF", "PT", "S", "T20",
+]
+ignore = [
+    "S101",  # assert allowed in tests and invariants
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["S105", "S106", "S603", "S607", "T201"]
+"arq_purge/cli.py" = ["T201"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

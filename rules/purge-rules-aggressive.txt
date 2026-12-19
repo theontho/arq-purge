@@ -1,0 +1,34 @@
+# AGGRESSIVE, opt-in only. These exclusions can destroy personal files, keys,
+# databases, VM images, configuration and uncommitted work. Review descendants first.
+/Applications/
+/opt/
+/Library/
+/Users/*/Applications/
+scratch/
+venv/
+.pixi/
+.build/
+/Users/*/Library/**/Cache/
+/Users/*/Library/**/Caches/
+/Users/*/.docker/
+/Users/*/.local/share/containers/
+/Users/*/.android/
+/Users/*/.gradle/
+/Users/*/.konan/
+/Users/*/.tart/
+/Users/*/Library/pnpm/
+/Users/*/Library/org.swift.swiftpm/
+/Users/*/Library/Android/
+/Users/*/.npm/
+/Users/*/.rustup/
+/Users/*/.rbenv/
+/Users/*/.bun/
+/Users/*/.nuget/
+/Users/*/micromamba/
+
+# Worktrees and ambiguous build prefixes
+.claude/worktrees/
+/Users/*/src/**/wt-*/
+/Users/*/src/*/build-*/
+/Users/*/work/**/wt-*/
+/Users/*/work/*/build-*/

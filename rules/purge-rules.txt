@@ -1,0 +1,76 @@
+# Conservative core for retroactive purges. Even directory-only rules can destroy
+# unique history. Dry-run with --removed-report and --removed-report-descendants
+# and review every removal before applying.
+
+# --- macOS SIP / DataVault paths that Arq can never read anyway ---
+/Users/*/Library/Daemon Containers/
+/Users/*/Library/Biome/streams/restricted/
+/Users/*/Library/DuetExpertCenter/
+/Users/*/Library/Group Containers/group.com.apple.CoreSpeech/Caches/
+/Users/*/Library/Containers/com.apple.findmy.FindMyWidgetPeople/
+
+# VM/OrbStack/Docker images intentionally excluded; review unique disks and volumes.
+/Users/*/OrbStack/
+/Users/*/.orbstack/
+/Users/*/.colima/
+/Users/*/.lima/
+/Users/*/Library/Group Containers/HUAQ24HBR6.dev.orbstack/
+/Users/*/Library/Group Containers/group.com.docker/
+/Users/*/Library/Containers/com.docker.docker/
+
+# Development products
+node_modules/
+.venv/
+.venv-*/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.next/
+.nuxt/
+.turbo/
+.svelte-kit/
+.parcel-cache/
+/Users/*/Library/Developer/Xcode/DerivedData/
+/Users/*/src/*/out/
+/Users/*/src/*/target/
+/Users/*/src/*/dist/
+/Users/*/src/*/build/
+/Users/*/work/*/out/
+/Users/*/work/*/target/
+/Users/*/work/*/dist/
+/Users/*/work/*/build/
+
+# Specific caches and installed toolchains
+/Users/*/Library/Caches/
+/Users/*/Library/Containers/*/Data/Library/Caches/
+/Users/*/Library/Messages/Caches/
+/Users/*/.cache/uv/
+/Users/*/.cache/pre-commit/
+/Users/*/.cache/zig/
+/Users/*/.cache/gh/
+/Users/*/.cache/selenium/
+/Users/*/.cache/gem/
+/Users/*/.cache/fontconfig/
+/Users/*/.cache/matplotlib/
+/Users/*/.cache/vscode-ripgrep/
+/Users/*/.cache/mesa_shader_cache/
+/Users/*/.cache/gstreamer-1.0/
+/Users/*/.cache/yt-dlp/
+/Users/*/.cache/huggingface/
+/Users/*/.cache/pip/
+/Users/*/.cache/go-build/
+/Users/*/.npm/_cacache/
+/Users/*/.cargo/registry/
+/Users/*/.cargo/git/
+/Users/*/.gradle/caches/
+/Users/*/.gradle/wrapper/dists/
+/Users/*/.nuget/packages/
+/Users/*/.pub-cache/
+/Users/*/go/pkg/mod/
+/Users/*/Library/pnpm/store/
+/Users/*/.rustup/toolchains/
+/Users/*/.rbenv/versions/
+/Users/*/.bun/install/cache/
