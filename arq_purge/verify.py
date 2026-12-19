@@ -8,6 +8,7 @@ import stat
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from .blobs import DEFAULT_JOBS, BlobPipeline, KeptPack, ObjectReader, PackConfig, PhysicalKey
@@ -497,6 +498,8 @@ class _Verifier:
         if self.rules.match(path.absolute, path.relative, is_dir=node.is_tree):
             self.excluded += 1
         pipeline.submit_node(node)
+        # Verify writes nothing: check sizes once the node's blobs are consumed, not per tree.
+        pipeline.after(partial(self.check_size, reader, node))
         tree_loc = node.tree_blob_loc
         if tree_loc is None:
             return
@@ -517,9 +520,6 @@ class _Verifier:
                 if not child.deleted:
                     size += child.item_size
                     count += child.contained_files_count if child.is_tree else 1
-            pipeline.flush()
-            for _, child in tree.children:
-                self.check_size(reader, child)
             self.active.remove(key)
             cached = (size, count, tree.version)
             self.checked[key, path_id] = cached
@@ -611,11 +611,9 @@ class _Verifier:
                 )
                 self.excluded += removed
                 self.visit(pipeline, doc.node, root, doc.node_tree_version)
-                pipeline.flush()
-                self.check_size(reader, doc.node)
                 self.records += 1
                 if reader.progress is not None:
-                    reader.progress.record_done()
+                    pipeline.after(reader.progress.record_done)
 
 
 def _verify_kept_packs(

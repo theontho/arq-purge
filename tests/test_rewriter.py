@@ -355,7 +355,9 @@ def test_regular_file_decoded_size_mismatch(tmp_path: Path) -> None:
             options=APPLY,
         )
     assert not output.exists()
-    assert "Regular file decoded size mismatch" in verify_backup_set(source, "plan").errors
+    for jobs in (1, 4):
+        report = verify_backup_set(source, "plan", jobs=jobs)
+        assert "Regular file decoded size mismatch" in report.errors
 
 
 def test_mixed_case_error_root_prefix() -> None:

@@ -7,7 +7,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Container
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from sys import intern
@@ -44,6 +44,7 @@ from .storage import (
 DEFAULT_JOBS = min(4, os.cpu_count() or 1)
 _MAX_PENDING = 32
 _MAX_PENDING_BYTES = 64 * 1024 * 1024
+_MAX_DEFERRED = 4096
 
 PhysicalKey: TypeAlias = tuple[str, int, int] | tuple[str]
 PackNamespace: TypeAlias = Literal["blobpacks", "largeblobpacks", "treepacks"]
@@ -54,6 +55,10 @@ class PackConfig:
     """copy_mode='copy' is the strictly source-immutable default.
 
     'hardlink' changes source st_nlink/st_ctime and requires a dedicated immutable snapshot.
+    With jobs > 1, two unpacked object paths sharing one inode fail closed: both versions
+    are recorded at submission, before the first link changes the inode. Arq names
+    unpacked objects by blob ID, so this needs an aliased source. jobs=1 reads each
+    object after the previous link.
     """
 
     blob_pack_target_bytes: int = 64 * 1024 * 1024
@@ -333,6 +338,7 @@ class _PendingBlob:
     length: int
     info: os.stat_result
     future: Future[tuple[bytes, int]]
+    after: list[Callable[[], None]] = field(default_factory=list)
 
 
 class BlobPipeline:
@@ -354,6 +360,7 @@ class BlobPipeline:
         self._pool = ThreadPoolExecutor(max_workers=jobs) if jobs > 1 else None
         self._pending: dict[PhysicalKey, _PendingBlob] = {}
         self._bytes = 0
+        self._deferred = 0
         self._large_decode = Lock()
 
     def _worker(
@@ -410,15 +417,29 @@ class BlobPipeline:
         for loc in node.xattrs_blob_locs:
             self.submit(loc)
 
+    def after(self, callback: Callable[[], None]) -> None:
+        """Run callback on this thread once every blob submitted so far has been consumed."""
+        if not self._pending:
+            callback()
+            return
+        # Consumption is FIFO, so the newest pending blob is consumed last.
+        next(reversed(self._pending.values())).after.append(callback)
+        self._deferred += 1
+        while self._deferred > _MAX_DEFERRED:
+            self._drain_one()
+
     def _drain_one(self) -> None:
         key, pending = next(iter(self._pending.items()))
         raw, decoded_size = pending.future.result()
         del self._pending[key]
         os.close(pending.fd)
         self._bytes -= pending.length
+        self._deferred -= len(pending.after)
         if self.reader.progress is not None:
             self.reader.progress.read(pending.length)
         self.consume(key, pending.loc, raw, pending.info, decoded_size)
+        for callback in pending.after:
+            callback()
 
     def flush(self) -> None:
         while self._pending:
