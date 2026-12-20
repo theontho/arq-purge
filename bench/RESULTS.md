@@ -132,3 +132,26 @@ Ethernet was restored, the compact extractor was retried with an 8 GiB NAS
 lease. It reached 7.4 GiB RSS and was blocked in cgroup memory-high throttling,
 so the retry was stopped without a generation plan. No home backups ran over
 Wi-Fi.
+
+## Pack reuse and kept-pack proofs (#15, #16), timed under a lease (`dev`, 3 snapshots)
+
+| Apply | Packs kept | Newly packed | Wall | Peak RSS | Read / written |
+|---|---:|---:|---:|---:|---|
+| Full re-pack (no reuse) | 0 | 9.2 GB | 907 s | 844 MB | – |
+| Reuse, default threshold, before #16 | 409 (6.9 GB) | 2.4 GB | 962 s | 845 MB | – |
+| Reuse, `--max-unused-total 5`, before #16 | 473 (8.5 GB) | 0.9 GB | 1,085 s | 909 MB | – |
+| Reuse, default threshold, with #16 proofs | 409 (6.9 GB) | 2.4 GB | 852 s | 985 MB | 61.8 GB / 27.9 GB |
+| Reuse, `--max-unused-total 5`, with #16 proofs | 473 (8.5 GB) | 0.9 GB | 837 s | 1,008 MB | 63.7 GB / 27.9 GB |
+
+**Per-phase I/O at the default threshold:**
+
+| Phase | Read | Written |
+|---|---:|---:|
+| Rewrite (includes 18.5 GB of standalone objects copied as-is) | 28.2 GB | 20.9 GB |
+| Kept-pack copy and proof | 12.2 GB | 6.9 GB |
+| Verification | 21.0 GB | – |
+| Equivalence | 0.4 GB | – |
+
+**Why arq-purge is slower than restic or rustic:**
+- arq-purge writes a separate, verified copy so the original stays untouched for rollback. It reads the source once to authenticate it, writes the copy, then reads the copy back once to prove it, which is about 3× the data size in I/O.
+- restic and rustic prune in place: they leave unchanged packs where they are and don't re-read what they wrote.
