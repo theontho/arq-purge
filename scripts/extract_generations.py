@@ -27,7 +27,7 @@ from arq_purge.format import decode_tree
 from arq_purge.model import Node
 from arq_purge.verify import read_inventory
 
-Listing = dict[str, tuple[str, ...]]
+Listing = dict[str, list[bytes | None]]
 
 
 def main() -> int:
@@ -42,17 +42,21 @@ def main() -> int:
         (doc for folder in inventory.folders for doc in folder.records.values()),
         key=lambda doc: doc.creation_date,
     )[: len(manifests)]
-    def listing(node: Node, rel: str, out: Listing) -> None:
+    def listing(node: Node, rel: str, out: Listing, gen: int, gens: int) -> None:
+        # One shared dict of path -> per-generation 12-byte digests keeps memory to a
+        # fraction of per-snapshot dicts of blob-id tuples (1.8 M paths x 3 generations).
         assert node.tree_blob_loc is not None
         for name, child in decode_tree(reader.plaintext(node.tree_blob_loc)).children:
             path = f"{rel}/{name}"
             if child.deleted:
                 continue
             if child.tree_blob_loc is not None:
-                listing(child, path, out)
+                listing(child, path, out, gen, gens)
             else:
-                kind = "l" if stat.S_ISLNK(child.mac_st_mode) else "f"
-                out[path] = (kind, *(loc.blob_identifier for loc in child.data_blob_locs))
+                kind = b"l" if stat.S_ISLNK(child.mac_st_mode) else b"f"
+                ids = b"\0".join(loc.blob_identifier.encode() for loc in child.data_blob_locs)
+                digest = hashlib.blake2b(kind + b"\0" + ids, digest_size=12).digest()
+                out.setdefault(path, [None] * gens)[gen] = digest
 
     def nodes_for(node: Node, rel: str, wanted: set[str], prefixes: set[str],
                   out: dict[str, Node]) -> None:
@@ -68,19 +72,17 @@ def main() -> int:
                 out[path] = child
 
     try:
-        listings: list[Listing] = []
-        for doc in records:
-            current: Listing = {}
-            listing(doc.node, "", current)
-            listings.append(current)
-        union = set().union(*listings)
-        volatile = sorted(p for p in union if len({lst.get(p) for lst in listings}) > 1)
+        table: Listing = {}
+        for gen, doc in enumerate(records):
+            listing(doc.node, "", table, gen, len(records))
+        union = table.keys()
+        volatile = sorted(p for p, digests in table.items() if len(set(digests)) > 1)
         print(f"{len(records)} snapshots, {len(union):,} stored paths, {len(volatile):,} volatile")
         values: dict[str, list[str | None]] = {p: [] for p in volatile}
         problems: list[str] = []
-        for generation, lst in enumerate(listings, start=1):
+        for generation in range(1, len(records) + 1):
             target = out_dir / f"gen{generation}"
-            wanted = {p for p in volatile if p in lst}
+            wanted = {p for p in volatile if table[p][generation - 1] is not None}
             prefixes = {
                 "/".join(parts[:i]) for p in wanted for parts in [p.split("/")]
                 for i in range(2, len(parts))
@@ -88,15 +90,14 @@ def main() -> int:
             nodes: dict[str, Node] = {}
             nodes_for(records[generation - 1].node, "", wanted, prefixes, nodes)
             for path in volatile:
-                ids = lst.get(path)
-                if ids is None:
+                if path not in wanted:
                     values[path].append(None)
                     continue
                 child = nodes[path]
                 data = b"".join(reader.plaintext(loc) for loc in child.data_blob_locs)
                 dest = target / path.lstrip("/")
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                if ids[0] == "l":
+                if stat.S_ISLNK(child.mac_st_mode):
                     os.symlink(data.decode(), dest)
                     value = "symlink:" + data.decode()
                 else:
