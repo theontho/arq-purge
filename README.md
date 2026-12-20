@@ -131,6 +131,10 @@ The backup format is the same everywhere, so the tool and its checks are identic
 - `tests/`: the synthetic test suite.
 - `scripts/`: the machine-specific harness used for the real-Arq tests (see [scripts/README.md](scripts/README.md)). It is provided for transparency and is not needed to use the tool.
 
+## Related
+
+- [arq-browser](https://github.com/theontho/arq-browser): a read-only local web browser and bloat analyzer for Arq 7 backup sets, built on this package's reader. Use it to see what is taking space before deciding what to purge.
+
 ## License
 
 MIT. See [LICENSE](LICENSE). Arq is a trademark of Haystack Software, which has no involvement in this project.
