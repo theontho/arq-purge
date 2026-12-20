@@ -63,6 +63,7 @@ from .storage import (
     IGNORED_ENTRIES,
     PACK_NAMESPACES,
     check_distinct_roots_and_live_inventory,
+    file_version,
     list_directory,
     open_regular_file,
     record_inventory_stats,
@@ -618,8 +619,10 @@ class _Verifier:
                 # Seed only the authenticated descriptors. submit() still claims
                 # each output descriptor before looking up the decoded length.
                 for name, proof in proofs.items():
-                    for loc, size, _ in proof.blobs:
-                        self.blob_lengths[name, loc.offset, loc.length] = size
+                    for offset, length, size in zip(
+                        proof.offsets, proof.lengths, proof.sizes, strict=True
+                    ):
+                        self.blob_lengths[name, offset, length] = size
             if progress is not None:
                 reader.progress = ProgressTracker(
                     progress, "verify", sum(f.total for f in inventory.folders)
@@ -639,7 +642,7 @@ class _Verifier:
             reader.validate_ranges()
             if proofs is not None:
                 for name, proof in proofs.items():
-                    for loc, _, _ in proof.blobs:
+                    for loc, _ in proof.descriptors(name):
                         if reader.claims.get((name, loc.offset, loc.length)) != loc:
                             raise ArqVerificationError("Kept blob descriptor changed")
             if io is not None:
@@ -709,11 +712,19 @@ def check_proof_versions(
     proofs: dict[str, KeptPackProof],
     staged: dict[PathParts, tuple[int, ...]],
 ) -> None:
-    """Match the exact file versions compared, including inode, size, mtime and ctime."""
+    """Re-stat each source pack and match both exact file versions compared.
+
+    Versions include device, inode, size, mtime and ctime. A proof without a
+    staged version never had its copy compared.
+    """
     for name, proof in proofs.items():
         parts = tuple(name.split("/")[2:])
+        with open_regular_file(
+            source.root / name[1:], allow_managed_source=source.allow_managed
+        ) as stream:
+            current = file_version(os.fstat(stream.fileno()))
         if (
-            source.pack_version(name) != proof.source_version
+            current != proof.source_version
             or not proof.staged_version
             or staged.get(parts) != (0, *proof.staged_version)
         ):

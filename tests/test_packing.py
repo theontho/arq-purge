@@ -4,6 +4,7 @@ import os
 import shutil
 from contextlib import closing
 from dataclasses import replace
+from hashlib import sha256
 from itertools import count
 from pathlib import Path
 from time import perf_counter
@@ -17,6 +18,7 @@ from arq_purge.blobs import KeptPack, ObjectReader, PackConfig
 from arq_purge.cli import main
 from arq_purge.errors import ArqSafetyError, ArqVerificationError
 from arq_purge.format import decode_tree, encode_backup_record, encode_tree
+from arq_purge.model import BlobLoc
 from arq_purge.packing import PackDiagnostics, plan_packs
 from arq_purge.report import PhaseIO, Progress, PurgeManifest
 from arq_purge.rewriter import RewriteOptions, rewrite_backup_set
@@ -547,9 +549,17 @@ def test_kept_pack_proof_requires_exact_copy(
     assert list(tmp_path.iterdir()) == [source]
 
 
-@pytest.mark.parametrize("mutation", ["descriptor", "replace", "edit"])
+@pytest.mark.parametrize(
+    ("mutation", "error"),
+    [
+        ("descriptor", "Kept blob descriptor changed"),
+        ("source", "Kept pack changed after comparison"),
+        ("replace", "changed"),
+        ("edit", "changed"),
+    ],
+)
 def test_kept_pack_proof_rechecked_before_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str, error: str
 ) -> None:
     source, out = tmp_path / "source", tmp_path / "out"
     pack = _with_gap(source, 0)
@@ -563,12 +573,14 @@ def test_kept_pack_proof_rechecked_before_publication(
         if name == "/" + pack.as_posix():
             staging.append(root)
             if mutation == "descriptor":
-                loc, size, digest = proof.blobs[0]
-                proof.blobs[0] = (replace(loc, blob_identifier="invalid"), size, digest)
+                proof.blob_ids[0] = "invalid"
+            elif mutation == "source":
+                # Same bytes, new version: only a re-stat of the source sees it.
+                os.utime(source / pack, ns=(1, 1))
 
     def mutate(progress: Progress) -> None:
         if progress.phase == "compare" and progress.records_done:
-            assert mutation != "descriptor"
+            assert mutation not in ("descriptor", "source")
             target = staging[0] / pack
             if mutation == "replace":
                 shutil.copyfile(target, target.with_suffix(".other"))
@@ -577,9 +589,119 @@ def test_kept_pack_proof_rechecked_before_publication(
                 target.write_bytes(b"!" * 90)
 
     monkeypatch.setattr(blobs.KeptPackProof, "check_copy", capture)
-    with pytest.raises((ArqSafetyError, ArqVerificationError), match="changed"):
+    with pytest.raises((ArqSafetyError, ArqVerificationError), match=error):
         rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY, progress=mutate)
     assert list(tmp_path.iterdir()) == [source]
+
+
+def test_kept_pack_proof_without_comparison_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    _with_gap(source, 0)
+    # A skipped readback leaves the proof without a staged version.
+    monkeypatch.setattr(blobs.KeptPackProof, "check_copy", lambda *args: None)
+    with pytest.raises(ArqVerificationError, match="Kept pack changed after comparison"):
+        rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_kept_pack_proof_descriptors_round_trip() -> None:
+    name = "/plan/blobpacks/00/pack.pack"
+    locs = [
+        BlobLoc("b" * 64, True, True, name, 10, 5, False, 2),
+        BlobLoc("a" * 40, True, False, name, 0, 10, True, 1),
+        BlobLoc("c" * 64, True, False, name, 15, 0, True, 0),
+    ]
+    proof = blobs.KeptPackProof((1, 2, 15, 3, 4))
+    for size, loc in enumerate(locs):
+        proof.add(name, loc, size, b"x" * loc.length)
+    proof.sort_by_offset()
+    assert list(proof.descriptors(name)) == [(locs[1], 1), (locs[0], 0), (locs[2], 2)]
+    assert bytes(proof.digests[:32]) == sha256(b"x" * 10).digest()
+    for loc in (replace(locs[0], relative_path="/other"), replace(locs[0], is_packed=False)):
+        with pytest.raises(ArqSafetyError, match="exactly"):
+            proof.add(name, loc, 0, b"")
+
+
+def _interleaved_kept_packs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[dict[str, list[int]], dict[str, bool]]:
+    """Folder b is written first but folder a is traversed first.
+
+    Two-blob packs hold [b0, b1], [b2, a0] and [a1, a2]. The middle pack is
+    consumed from its end and stays open while the other two packs start.
+    Returns the consumed offsets per pack and whether each pack finished
+    through its writer.
+    """
+    source, out = tmp_path / "source", tmp_path / "out"
+
+    def folder(name: str) -> SyntheticFolderSpec:
+        files = tuple(
+            (f"{name}{i}", SyntheticFileSpec(f"{name}{i}".encode() * 50, compression=0))
+            for i in range(3)
+        )
+        return _folder(
+            SyntheticDirSpec(
+                (*files, ("remove", SyntheticFileSpec(b"gone", storage="standardobjects")))
+            ),
+            name,
+        )
+
+    build_synthetic_backup(
+        source,
+        SyntheticBackupSpec(
+            (folder("b"), folder("a")),
+            plan_uuid="plan",
+            is_encrypted=False,
+            pack_config=PackConfig(blob_pack_target_bytes=200),
+        ),
+    )
+    consumed: dict[str, list[int]] = {}
+    with_writer: dict[str, bool] = {}
+    stage = blobs.BlobMigrator._stage_kept_blob
+    finish = blobs.BlobMigrator._finish_kept
+
+    def track_stage(
+        migrator: blobs.BlobMigrator, name: str, loc: BlobLoc, raw: bytes, size: int
+    ) -> None:
+        consumed.setdefault(name, []).append(loc.offset)
+        stage(migrator, name, loc, raw, size)
+
+    def track_finish(
+        migrator: blobs.BlobMigrator, name: str, pack: KeptPack, proof: blobs.KeptPackProof
+    ) -> None:
+        with_writer[name] = name in migrator._kept_writers
+        finish(migrator, name, pack, proof)
+
+    monkeypatch.setattr(blobs.BlobMigrator, "_stage_kept_blob", track_stage)
+    monkeypatch.setattr(blobs.BlobMigrator, "_finish_kept", track_finish)
+    result = rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY)
+    assert result.pack_migration.kept_packs == 3
+    assert result.verification is not None
+    assert result.verification.passed
+    for name in consumed:
+        assert (out / name[1:]).read_bytes() == (source / name[1:]).read_bytes()
+    return consumed, with_writer
+
+
+def test_kept_pack_writer_seeks_backwards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    consumed, with_writer = _interleaved_kept_packs(tmp_path, monkeypatch)
+    assert all(with_writer.values())
+    assert sorted(consumed.values()) == [[0, 100], [0, 100], [100, 0]]
+
+
+def test_kept_pack_writer_and_fallback_in_one_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(blobs, "_MAX_KEPT_WRITERS", 1)
+    consumed, with_writer = _interleaved_kept_packs(tmp_path, monkeypatch)
+    # Only the middle pack, opened first and finished last, gets the writer.
+    assert {tuple(consumed[name]): writer for name, writer in with_writer.items()} == {
+        (100, 0): True,
+        (0, 100): False,
+    }
+    assert list(with_writer.values()).count(False) == 2
 
 
 @pytest.mark.parametrize("gap", [0, 1024])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from array import array
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Container, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,7 +16,7 @@ from sys import intern
 from threading import Lock
 from traceback import clear_frames
 from types import TracebackType
-from typing import BinaryIO, Literal, TypeAlias
+from typing import BinaryIO, Literal, TypeAlias, cast
 from uuid import uuid4
 
 from .crypto import (
@@ -508,15 +509,67 @@ def _copy_pack(source: BinaryIO, target: BinaryIO, size: int) -> int:
 
 @dataclass(slots=True)
 class KeptPackProof:
-    """Run-local evidence only. Claims from planning are NOT authenticated blobs."""
+    """Run-local evidence only. Claims from planning are NOT authenticated blobs.
+
+    Parallel columns hold one entry per authenticated blob: its descriptor fields
+    other than the pack name, its decoded size and the SHA-256 of its stored bytes.
+    Columns are kept instead of BlobLoc objects to bound memory for many kept blobs.
+    check_copy drops the digests; verification rebuilds each descriptor exactly.
+    """
 
     source_version: tuple[int, ...]
-    blobs: list[tuple[BlobLoc, int, bytes]] = field(default_factory=list)
+    offsets: array[int] = field(default_factory=lambda: array("q"))
+    lengths: array[int] = field(default_factory=lambda: array("q"))
+    sizes: array[int] = field(default_factory=lambda: array("q"))
+    blob_ids: list[str] = field(default_factory=list)
+    flags: bytearray = field(default_factory=bytearray)
+    digests: bytearray = field(default_factory=bytearray)
     identity: tuple[int, ...] = ()
     staged_version: tuple[int, ...] = ()
 
+    def add(self, name: str, loc: BlobLoc, size: int, raw: bytes) -> None:
+        flags = loc.is_large_pack | loc.stretch_encryption_key << 1 | loc.compression_type << 2
+        if not 0 <= flags <= 0xFF or (
+            _kept_descriptor(name, loc.blob_identifier, flags, loc.offset, loc.length) != loc
+        ):
+            raise ArqSafetyError("Kept blob descriptor cannot be recorded exactly")
+        self.offsets.append(loc.offset)
+        self.lengths.append(loc.length)
+        self.sizes.append(size)
+        self.blob_ids.append(loc.blob_identifier)
+        self.flags.append(flags)
+        self.digests += sha256(raw).digest()
+
+    def sort_by_offset(self) -> None:
+        if all(a <= b for a, b in pairwise(self.offsets)):
+            return
+        order = sorted(range(len(self.offsets)), key=self.offsets.__getitem__)
+        self.offsets = array("q", (self.offsets[i] for i in order))
+        self.lengths = array("q", (self.lengths[i] for i in order))
+        self.sizes = array("q", (self.sizes[i] for i in order))
+        self.blob_ids = [self.blob_ids[i] for i in order]
+        self.flags = bytearray(self.flags[i] for i in order)
+        digests = bytearray(len(self.digests))
+        for target, i in enumerate(order):
+            digests[32 * target : 32 * target + 32] = self.digests[32 * i : 32 * i + 32]
+        self.digests = digests
+
+    def descriptors(self, name: str) -> Iterator[tuple[BlobLoc, int]]:
+        """Rebuild each authenticated descriptor with its decoded size."""
+        for blob_id, flags, offset, length, size in zip(
+            self.blob_ids, self.flags, self.offsets, self.lengths, self.sizes, strict=True
+        ):
+            yield _kept_descriptor(name, blob_id, flags, offset, length), size
+
+    def drop_descriptors(self) -> None:
+        """Keep only the file versions, which publication rechecks."""
+        self.offsets, self.lengths, self.sizes = array("q"), array("q"), array("q")
+        self.blob_ids, self.flags, self.digests = [], bytearray(), bytearray()
+
     def check_copy(self, source: ObjectReader, root: Path, name: str, io: PhaseIO) -> None:
         """Read back every staged byte. Compare trees and gaps directly, data by hash."""
+        if len(self.digests) != 32 * len(self.offsets):
+            raise ArqSafetyError("Kept pack proof has no digests")
         with (
             open_regular_file(
                 source.root / name[1:], allow_managed_source=source.allow_managed
@@ -557,14 +610,31 @@ class KeptPackProof:
                 if digest is not None and hasher.digest() != digest:
                     raise ArqSafetyError("Kept pack differs from authenticated bytes")
 
-            for loc, _, digest in self.blobs:
-                if loc.length:
-                    compare_until(loc.offset)
-                    compare_until(loc.offset + loc.length, digest)
-                elif loc.offset > version[2] or digest != sha256(b"").digest():
+            empty = sha256(b"").digest()
+            for index, (offset, length) in enumerate(zip(self.offsets, self.lengths, strict=True)):
+                digest = bytes(self.digests[32 * index : 32 * index + 32])
+                if length:
+                    compare_until(offset)
+                    compare_until(offset + length, digest)
+                elif offset > version[2] or digest != empty:
                     raise ArqSafetyError("Invalid empty kept blob")
             compare_until(version[2])
+        # Verification needs only the descriptors and decoded sizes.
+        self.digests = bytearray()
         self.staged_version = version
+
+
+def _kept_descriptor(name: str, blob_id: str, flags: int, offset: int, length: int) -> BlobLoc:
+    return BlobLoc(
+        blob_id,
+        True,
+        bool(flags & 1),
+        name,
+        offset,
+        length,
+        bool(flags & 2),
+        cast(CompressionType, flags >> 2),
+    )
 
 
 @dataclass(slots=True)
@@ -777,7 +847,7 @@ class BlobMigrator:
             # Overflow packs use the ordinary whole-file copy at finalize.
             if len(self._kept_writers) < _MAX_KEPT_WRITERS:
                 self._open_kept(name)
-        proof.blobs.append((loc, size, sha256(raw).digest()))
+        proof.add(name, loc, size, raw)
         writer = self._kept_writers.get(name)
         if writer is not None:
             if writer.stream.tell() != loc.offset:
@@ -789,12 +859,14 @@ class BlobMigrator:
                 self._finish_kept(name, pack, proof)
 
     def _finish_kept(self, name: str, pack: KeptPack, proof: KeptPackProof) -> None:
-        proof.blobs.sort(key=lambda entry: entry[0].offset)
+        proof.sort_by_offset()
         writer = self._kept_writers.get(name)
         # Fill only the complement of already-written ranges, including gaps,
         # removed bytes and trees. A deferred pack has no written ranges.
         ranges: Iterator[tuple[int, int]] = (
-            (loc.offset, loc.offset + loc.length) for loc, _, _ in proof.blobs if loc.length
+            (offset, offset + length)
+            for offset, length in zip(proof.offsets, proof.lengths, strict=True)
+            if length
         )
         if writer is None:
             writer = self._open_kept(name)

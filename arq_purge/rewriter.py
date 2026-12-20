@@ -830,7 +830,7 @@ def rewrite_backup_set_detailed(
             )
             assert_verified(verification)
             for proof in proofs.values():
-                proof.blobs.clear()  # Only file versions are needed past verification.
+                proof.drop_descriptors()
             if staged_stats != record_inventory_stats(
                 staging, plan_uuid, allow_managed_source=False, include_objects=True
             ):
