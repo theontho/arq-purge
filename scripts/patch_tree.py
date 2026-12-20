@@ -32,6 +32,18 @@ def value(path: Path) -> str | None:
     return digest.hexdigest()
 
 
+def copy_sparse(source: Path, dest: Path) -> None:
+    """Copy without writing zero runs, so a sparse VM image (160 GB logical) stays sparse."""
+    with source.open("rb") as reader, dest.open("wb") as writer:
+        for block in iter(lambda: reader.read(1 << 20), b""):
+            if block.count(0) == len(block):
+                writer.seek(len(block), os.SEEK_CUR)
+            else:
+                writer.write(block)
+        writer.truncate()
+    shutil.copystat(source, dest)
+
+
 def remove(tree: Path, dest: Path) -> None:
     dest.unlink()
     parent = dest.parent
@@ -67,8 +79,11 @@ def main() -> int:
             continue
         extracted = source / rel.lstrip("/")
         dest.parent.mkdir(parents=True, exist_ok=True)
+        info = extracted.lstat()
         if extracted.is_symlink():
             os.symlink(os.readlink(extracted), dest)
+        elif info.st_blocks * 512 < info.st_size:
+            copy_sparse(extracted, dest)
         else:
             shutil.copy2(extracted, dest)
         written += 1

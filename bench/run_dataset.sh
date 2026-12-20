@@ -31,7 +31,7 @@ if [ ! -f "$BASE/$D/extract/plan.json" ]; then
   fi
   local_extract="$BASE/$D/extract"
   mkdir -p "$local_extract.partial"
-  copy=(rsync -a --delete "$HOST:$RB/$D-extract/" "$local_extract.partial/")
+  copy=(rsync -a -S --delete "$HOST:$RB/$D-extract/" "$local_extract.partial/")
   if [ -n "${BENCH_WIRED_INTERFACE:-}" ]; then
     BENCH_STORAGE_MEM=4G python3 bench/run_step.py "bench $D extract copy" "${copy[@]}"
   else
