@@ -12,7 +12,15 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
-from .blobs import DEFAULT_JOBS, BlobPipeline, KeptPack, ObjectReader, PackConfig, PhysicalKey
+from .blobs import (
+    DEFAULT_JOBS,
+    BlobPipeline,
+    KeptPack,
+    KeptPackProof,
+    ObjectReader,
+    PackConfig,
+    PhysicalKey,
+)
 from .crypto import Arq7KeySet
 from .errors import (
     ArqFormatError,
@@ -48,7 +56,7 @@ from .model import (
 )
 from .packing import plan_packs
 from .removals import Authorizations, ProtectionCheck, ProtectionConflict, RemovalAudit
-from .report import ProgressCallback, ProgressTracker, VerificationReport
+from .report import PhaseIO, ProgressCallback, ProgressTracker, VerificationReport
 from .rules import LogicalPath, PathIds, RuleSet, component_key, parse_posix_parts, same_components
 from .storage import (
     BLOB_NAMESPACES,
@@ -82,6 +90,7 @@ class Inventory:
     metadata: dict[PathParts, bytes] = field(repr=False)
     history_dirs: tuple[PathParts, ...]
     folders: tuple[FolderInventory, ...]
+    bytes_read: int
 
 
 _PLAN_FILES = frozenset(
@@ -152,9 +161,14 @@ def read_inventory(
     validate_component(plan_uuid)
     plan = root / plan_uuid
 
+    bytes_read = 0
+
     def read(path: Path) -> bytes:
+        nonlocal bytes_read
         with open_regular_file(path, allow_managed_source=allow_managed_source) as stream:
-            return stream.read()
+            data = stream.read()
+            bytes_read += len(data)
+            return data
 
     raw = read(plan / "backupconfig.json")
     config = decode_backup_config(raw)
@@ -230,7 +244,9 @@ def read_inventory(
         folders.append(
             FolderInventory(uuid, meta, folder_raw, records, total, incomplete, unsupported)
         )
-    return Inventory(config, keyset, extra, metadata, tuple(history_dirs), tuple(folders))
+    return Inventory(
+        config, keyset, extra, metadata, tuple(history_dirs), tuple(folders), bytes_read
+    )
 
 
 def _json_strings(value: JsonValue) -> Iterator[str]:
@@ -575,6 +591,9 @@ class _Verifier:
         allow_managed_source: bool,
         progress: ProgressCallback | None,
         jobs: int,
+        proofs: dict[str, KeptPackProof] | None,
+        source: ObjectReader | None,
+        io: PhaseIO | None,
     ) -> None:
         inventory = read_inventory(
             target_root, plan_uuid, password, allow_managed_source=allow_managed_source
@@ -589,6 +608,18 @@ class _Verifier:
             allow_managed_source=allow_managed_source,
         )
         with closing(reader):
+            if proofs is not None:
+                if (
+                    source is None
+                    or reader.config != source.config
+                    or reader.keyset != source.keyset
+                ):
+                    raise ArqVerificationError("Kept pack decoding context changed")
+                # Seed only the authenticated descriptors. submit() still claims
+                # each output descriptor before looking up the decoded length.
+                for name, proof in proofs.items():
+                    for loc, size, _ in proof.blobs:
+                        self.blob_lengths[name, loc.offset, loc.length] = size
             if progress is not None:
                 reader.progress = ProgressTracker(
                     progress, "verify", sum(f.total for f in inventory.folders)
@@ -601,9 +632,18 @@ class _Verifier:
                 if reader.progress is not None:
                     reader.progress.blobs = len(self.blob_lengths)
 
+            if reader.progress is not None:
+                reader.progress.blobs = len(self.blob_lengths)
             with BlobPipeline(reader, jobs, self.blob_lengths, remember) as pipeline:
                 self.check_records(inventory, pipeline)
             reader.validate_ranges()
+            if proofs is not None:
+                for name, proof in proofs.items():
+                    for loc, _, _ in proof.blobs:
+                        if reader.claims.get((name, loc.offset, loc.length)) != loc:
+                            raise ArqVerificationError("Kept blob descriptor changed")
+            if io is not None:
+                io.bytes_read += inventory.bytes_read + reader.bytes_read
             self.coverage(reader)
             reader.revalidate()
 
@@ -635,6 +675,7 @@ def _verify_kept_packs(
     planned: dict[str, KeptPack],
     actual: dict[str, KeptPack],
     max_unused_percent: int,
+    proofs: dict[str, KeptPackProof] | None = None,
 ) -> None:
     for name, pack in actual.items():
         expected = planned.get(name)
@@ -645,21 +686,38 @@ def _verify_kept_packs(
             or pack.dead * 100 > pack.size * max_unused_percent
         ):
             raise ArqVerificationError("Unreferenced pack bytes outside kept ranges")
-        # Referenced bytes are already authenticated, but the gaps have no blob IDs.
-        with (
-            open_regular_file(
-                source.root / name[1:], allow_managed_source=source.allow_managed
-            ) as original,
-            open_regular_file(target_root / name[1:]) as copy,
-        ):
-            while chunk := original.read(1024 * 1024):
-                if copy.read(len(chunk)) != chunk:
+        if proofs is None:
+            # Referenced bytes are already authenticated, but the gaps have no blob IDs.
+            with (
+                open_regular_file(
+                    source.root / name[1:], allow_managed_source=source.allow_managed
+                ) as original,
+                open_regular_file(target_root / name[1:]) as copy,
+            ):
+                while chunk := original.read(1024 * 1024):
+                    if copy.read(len(chunk)) != chunk:
+                        raise ArqVerificationError("Kept pack differs from source")
+                if copy.read(1):
                     raise ArqVerificationError("Kept pack differs from source")
-            if copy.read(1):
-                raise ArqVerificationError("Kept pack differs from source")
         # Carry the expected removal accounting into the independent source walk
         # only after matching the actual destination ranges.
         actual[name] = expected
+
+
+def check_proof_versions(
+    source: ObjectReader,
+    proofs: dict[str, KeptPackProof],
+    staged: dict[PathParts, tuple[int, ...]],
+) -> None:
+    """Match the exact file versions compared, including inode, size, mtime and ctime."""
+    for name, proof in proofs.items():
+        parts = tuple(name.split("/")[2:])
+        if (
+            source.pack_version(name) != proof.source_version
+            or not proof.staged_version
+            or staged.get(parts) != (0, *proof.staged_version)
+        ):
+            raise ArqVerificationError("Kept pack changed after comparison")
 
 
 def verify_backup_set(
@@ -676,6 +734,8 @@ def verify_backup_set(
     max_unused_total: int | None = None,
     jobs: int = DEFAULT_JOBS,
     _planned_packs: tuple[ObjectReader, dict[str, KeptPack]] | None = None,
+    _proofs: dict[str, KeptPackProof] | None = None,
+    _io: PhaseIO | None = None,
 ) -> VerificationReport:
     """Strict storage rejects orphans and dead bytes except in proven source copies."""
     strict_storage = strict_storage or max_unused_total is not None
@@ -688,7 +748,26 @@ def verify_backup_set(
         before = record_inventory_stats(
             target_root, plan_uuid, allow_managed_source=allow_managed_source, include_objects=True
         )
-        verifier.run(target_root, plan_uuid, password, allow_managed_source, progress, jobs)
+        source = _planned_packs[0] if _planned_packs is not None else None
+        if _proofs is not None:
+            if (
+                source is None
+                or _planned_packs is None
+                or not _planned_packs[1].keys() <= _proofs.keys()
+            ):
+                raise ArqVerificationError("Missing kept pack proofs")
+            check_proof_versions(source, _proofs, before)
+        verifier.run(
+            target_root,
+            plan_uuid,
+            password,
+            allow_managed_source,
+            progress,
+            jobs,
+            _proofs,
+            source,
+            _io,
+        )
         if (
             max_unused_total is not None
             and verifier.dead_pack_bytes * 100 > verifier.packed_bytes * max_unused_total
@@ -700,7 +779,7 @@ def verify_backup_set(
             if _planned_packs is not None:
                 # The publishing rewrite retains its source versions for final revalidation.
                 _verify_kept_packs(
-                    target_root, *_planned_packs, verifier.dead_packs, max_unused_percent
+                    target_root, *_planned_packs, verifier.dead_packs, max_unused_percent, _proofs
                 )
             elif source_root is not None:
                 inventory = read_inventory(

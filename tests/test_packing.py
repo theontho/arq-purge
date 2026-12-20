@@ -4,19 +4,21 @@ import os
 import shutil
 from contextlib import closing
 from dataclasses import replace
+from itertools import count
 from pathlib import Path
 from time import perf_counter
 from typing import BinaryIO
+from uuid import UUID
 
 import pytest
 
 from arq_purge import blobs, rewriter, verify
 from arq_purge.blobs import KeptPack, ObjectReader, PackConfig
 from arq_purge.cli import main
-from arq_purge.errors import ArqSafetyError
+from arq_purge.errors import ArqSafetyError, ArqVerificationError
 from arq_purge.format import decode_tree, encode_backup_record, encode_tree
 from arq_purge.packing import PackDiagnostics, plan_packs
-from arq_purge.report import PurgeManifest
+from arq_purge.report import PhaseIO, Progress, PurgeManifest
 from arq_purge.rewriter import RewriteOptions, rewrite_backup_set
 from arq_purge.rules import RuleSet
 from arq_purge.synthetic import (
@@ -85,6 +87,9 @@ def test_max_unused_percent(tmp_path: Path, gap: int, threshold: int, *, keep: b
         == (gap if keep else 0)
     )
     assert dry.pack_migration.kept_pack_bytes == stats.kept_pack_bytes
+    assert dry.phase_io["rewrite"].bytes_read > 0
+    assert not any(io.bytes_written for io in dry.phase_io.values())
+    assert all(io == PhaseIO() for k, io in dry.phase_io.items() if k != "rewrite")
     for manifest in (dry, applied):
         assert any("Unreferenced old data stays" in w for w in manifest.warnings) == bool(
             stats.kept_dead_bytes
@@ -447,7 +452,11 @@ def test_unchanged_encrypted_tree_blob(tmp_path: Path, *, separate: bool) -> Non
     assert original == copied
 
 
-def test_copy_file_range_partial_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("writers", "kernel_bytes"), [(0, 10), (1, 5)])
+def test_copy_file_range_partial_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writers: int, kernel_bytes: int
+) -> None:
+    monkeypatch.setattr(blobs, "_MAX_KEPT_WRITERS", writers)
     source, out = tmp_path / "source", tmp_path / "out"
     _with_gap(source)
 
@@ -459,8 +468,10 @@ def test_copy_file_range_partial_fallback(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(os, "copy_file_range", partial, raising=False)
     result = rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY)
     stats = result.pack_migration
-    assert stats.copy_file_range_bytes == 10
-    assert stats.buffered_copy_bytes == stats.kept_pack_bytes - 10
+    # With a free writer the data copy starts at the gap. Without one,
+    # both ordinary whole-file copies start at offset zero.
+    assert stats.copy_file_range_bytes == kernel_bytes
+    assert stats.buffered_copy_bytes == stats.kept_pack_bytes - kernel_bytes
 
 
 @pytest.mark.parametrize("outside_link", [True, False])
@@ -484,6 +495,166 @@ def test_kept_pack_mutation_blocks_publication(
     with pytest.raises(ArqSafetyError, match="changed"):
         rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY)
     assert set(tmp_path.iterdir()) == ({source, pack} if outside_link else {source})
+
+
+def test_kept_pack_disjoint_gaps(tmp_path: Path) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    root = SyntheticDirSpec(
+        tuple(
+            (
+                f"{'junk' if i % 2 == 0 else 'keep'}{i}",
+                SyntheticFileSpec(bytes([i]) * (1 if i % 2 == 0 else 90), compression=0),
+            )
+            for i in range(5)
+        )
+    )
+    build_synthetic_backup(
+        source, SyntheticBackupSpec((_folder(root),), plan_uuid="plan", is_encrypted=False)
+    )
+    options = replace(APPLY, pack_config=PackConfig(max_unused_total=100))
+    result = rewrite_backup_set(
+        source, "plan", RuleSet.from_patterns(["junk*"]), output_root=out, options=options
+    )
+    assert result.pack_migration.kept_removed_bytes == 3
+    assert result.phase_io["kept_pack_copy"] == PhaseIO(189, 183)
+    (pack,) = (source / "plan/blobpacks").rglob("*.pack")
+    assert (out / pack.relative_to(source)).read_bytes() == pack.read_bytes()
+
+
+@pytest.mark.parametrize("mutation", ["live", "gap", "replace", "source"])
+def test_kept_pack_proof_requires_exact_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    pack = _with_gap(source, 10 if mutation == "gap" else 0)
+    finalize = blobs.BlobMigrator.finalize
+
+    def corrupt(migrator: blobs.BlobMigrator) -> None:
+        finalize(migrator)
+        assert migrator.root is not None
+        target = (source if mutation == "source" else migrator.root) / pack
+        if mutation == "replace":
+            shutil.copyfile(target, target.with_suffix(".other"))
+            target.with_suffix(".other").replace(target)
+        else:
+            data = bytearray(target.read_bytes())
+            data[-1] ^= 1
+            target.write_bytes(data)
+
+    monkeypatch.setattr(blobs.BlobMigrator, "finalize", corrupt)
+    with pytest.raises(ArqSafetyError, match=r"differs|changed"):
+        rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize("mutation", ["descriptor", "replace", "edit"])
+def test_kept_pack_proof_rechecked_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    pack = _with_gap(source, 0)
+    check = blobs.KeptPackProof.check_copy
+    staging: list[Path] = []
+
+    def capture(
+        proof: blobs.KeptPackProof, reader: ObjectReader, root: Path, name: str, io: PhaseIO
+    ) -> None:
+        check(proof, reader, root, name, io)
+        if name == "/" + pack.as_posix():
+            staging.append(root)
+            if mutation == "descriptor":
+                loc, size, digest = proof.blobs[0]
+                proof.blobs[0] = (replace(loc, blob_identifier="invalid"), size, digest)
+
+    def mutate(progress: Progress) -> None:
+        if progress.phase == "compare" and progress.records_done:
+            assert mutation != "descriptor"
+            target = staging[0] / pack
+            if mutation == "replace":
+                shutil.copyfile(target, target.with_suffix(".other"))
+                target.with_suffix(".other").replace(target)
+            else:
+                target.write_bytes(b"!" * 90)
+
+    monkeypatch.setattr(blobs.KeptPackProof, "check_copy", capture)
+    with pytest.raises((ArqSafetyError, ArqVerificationError), match="changed"):
+        rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY, progress=mutate)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize("gap", [0, 1024])
+def test_kept_pack_phase_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: int) -> None:
+    source, out = tmp_path / "source", tmp_path / "out"
+    ids = count(1)
+    monkeypatch.setattr(blobs, "uuid4", lambda: UUID(int=next(ids)))
+    size, packs = 65536, 32
+    children = tuple(
+        (f"keep{i}", SyntheticFileSpec(bytes([i]) * size, compression=0)) for i in range(packs)
+    )
+    root = SyntheticDirSpec(
+        (*children, ("remove", SyntheticFileSpec(b"gone", storage="standardobjects")))
+    )
+    build_synthetic_backup(
+        source,
+        SyntheticBackupSpec(
+            (_folder(root),),
+            plan_uuid="plan",
+            is_encrypted=False,
+            pack_config=PackConfig(blob_pack_target_bytes=size),
+        ),
+    )
+    for pack in (source / "plan/blobpacks").rglob("*.pack"):
+        with pack.open("ab") as stream:
+            stream.write(b"!" * gap)
+
+    def metadata(path: Path) -> int:
+        return sum(
+            p.stat().st_size
+            for p in path.rglob("*")
+            if p.is_file() and p.suffix != ".pack" and "standardobjects" not in p.parts
+        )
+
+    # Count actual range reads, independent of manifest counters. Staged readback
+    # and gap comparison use streams, not the blob pipeline.
+    pread = os.pread
+    reads: list[int] = []
+
+    def track(fd: int, length: int, offset: int) -> bytes:
+        data = pread(fd, length, offset)
+        reads.append(len(data))
+        return data
+
+    monkeypatch.setattr(os, "pread", track)
+    manifest = rewrite_backup_set(source, "plan", RULES, output_root=out, options=APPLY)
+    assert manifest.pack_migration.kept_packs == packs
+    assert manifest.verification is not None
+    assert manifest.verification.blobs_checked == packs
+    assert reads.count(size) == packs  # only the source traversal
+    (tree,) = (source / "plan/treepacks").rglob("*.pack")
+    (new_tree,) = (out / "plan/treepacks").rglob("*.pack")
+    src_tree, dst_tree = tree.stat().st_size, new_tree.stat().st_size
+    live, dead = size * packs, gap * packs
+    dst = metadata(out) + dst_tree
+    assert manifest.phase_io == {
+        "rewrite": PhaseIO(metadata(source) + 2 * src_tree + live, dst),
+        "kept_pack_copy": PhaseIO(live + 3 * dead, live + dead),
+        "verification": PhaseIO(dst, 0),
+        "equivalence": PhaseIO(metadata(source) + src_tree + dst, 0),
+    }
+    # Previous apply copied every source pack and ran the standalone verification
+    # path: full blob reads plus both entire files for every pack with gaps.
+    before = {name: io.bytes_read for name, io in manifest.phase_io.items()}
+    before["kept_pack_copy"] = live + dead
+    before["verification"] += live + (2 * (live + dead) if gap else 0)
+    after = {name: io.bytes_read for name, io in manifest.phase_io.items()}
+    print(f"gap={gap} before={before} after={after}")
+    assert sum(before.values()) - sum(after.values()) == live * (3 if gap else 1)
+    reads.clear()
+    assert verify_backup_set(out, "plan").passed
+    assert reads.count(size) == packs
+    assert sum(reads) + metadata(out) == live + dst
+    next((out / "plan/blobpacks").rglob("*.pack")).write_bytes(b"?" * (size + gap))
+    assert not verify_backup_set(out, "plan").passed
 
 
 def test_partial_repack_benchmark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

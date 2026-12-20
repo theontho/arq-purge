@@ -28,6 +28,7 @@ from .verify import Inventory, filter_errors, read_inventory, validate_root_vers
 class EquivalenceResult:
     records_compared: int
     trees_compared: int
+    bytes_read: int
 
 
 def _content(loc: BlobLoc) -> tuple[str, bool, bool, int]:
@@ -214,7 +215,11 @@ def compare_inventories(
     audit.check_accounting()
     source_reader.validate_ranges()
     output_reader.validate_ranges()
-    return EquivalenceResult(records, len(comparer.memo))
+    return EquivalenceResult(
+        records,
+        len(comparer.memo),
+        source.bytes_read + output.bytes_read + source_reader.bytes_read + output_reader.bytes_read,
+    )
 
 
 def compare_with_source(

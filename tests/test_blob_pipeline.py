@@ -129,7 +129,7 @@ def test_ordered_encrypted_rewrite(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                     assert current_thread() is main_thread()
                 else:
                     assert current_thread() is not main_thread()
-                    # Force a later blob of every kind to complete first, in both phases.
+                    # Force a later blob of each submitted kind to complete first.
                     phase = (reader.root == source.root, name)
                     key = (
                         (loc.relative_path, loc.offset, loc.length)
@@ -156,9 +156,9 @@ def test_ordered_encrypted_rewrite(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert manifest.pack_migration.kept_packs == 1
         assert manifest.pack_migration.output_large_blob_packs == 2
         if jobs > 1:
-            assert set(first) == {
-                (phase, name) for phase in (True, False) for name in (*KINDS, "kept")
-            }
+            assert set(first) == {(phase, name) for phase in (True, False) for name in KINDS} | {
+                (True, "kept")
+            }  # No second decode for proven ciphertext.
             assert all(later[phase].is_set() for phase in first)
         return {
             p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()

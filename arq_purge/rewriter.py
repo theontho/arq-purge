@@ -39,6 +39,7 @@ from .removals import (
 )
 from .report import (
     FolderRewriteReport,
+    PhaseIO,
     ProgressCallback,
     ProgressTracker,
     PurgeManifest,
@@ -62,6 +63,7 @@ from .verify import (
     Inventory,
     assert_verified,
     check_dropped_folder_metadata,
+    check_proof_versions,
     filter_errors,
     object_file_stats,
     read_inventory,
@@ -694,12 +696,22 @@ def rewrite_backup_set_detailed(
             additional_unpacked_dirs=inventory.additional_unpacked_dirs,
             allow_managed_source=options.allow_managed_source,
         )
+        rewrite_io = PhaseIO()
+        verify_io = PhaseIO()
+        compare_io = PhaseIO()
+        phase_io = {
+            "rewrite": rewrite_io,
+            "kept_pack_copy": blobs.copy_io,
+            "verification": verify_io,
+            "equivalence": compare_io,
+        }
         if staging is not None:
             staged_directory(staging, (plan_uuid, "backupfolders"))
             for parts in inventory.history_dirs:
                 staged_directory(staging, parts)
             for parts, raw in inventory.metadata.items():
                 stage_bytes(staging, parts, raw)
+                rewrite_io.bytes_written += len(raw)
             for folder in inventory.folders:
                 if not rules.should_drop_folder(folder.uuid):
                     stage_bytes(
@@ -707,6 +719,7 @@ def rewrite_backup_set_detailed(
                         (plan_uuid, "backupfolders", folder.uuid, "backupfolder.json"),
                         folder.raw,
                     )
+                    rewrite_io.bytes_written += len(folder.raw)
         try:
             if progress is not None:
                 total = sum(
@@ -776,7 +789,14 @@ def rewrite_backup_set_detailed(
         allowed_roots = tuple(sorted(combined.allowed))
         bypassed = tuple(sorted({path for paths in combined.bypassed.values() for path in paths}))
         pending = rewrite.pending
-        # Retain only the source versions and the ranges needed to prove dead bytes.
+        rewrite_io.bytes_read = inventory.bytes_read + reader.bytes_read
+        if staging is not None:
+            rewrite_io.bytes_written += stats.migrated_packed_bytes + stats.output_tree_bytes
+            if options.pack_config.copy_mode == "copy":
+                rewrite_io.bytes_written += stats.migrated_unpacked_bytes
+        proofs = blobs.proofs
+        if staging is not None and proofs.keys() != blobs.kept.keys():
+            raise ArqSafetyError("Incomplete kept pack proofs")
         dead_packs = {name: pack for name, pack in blobs.kept.items() if pack.dead}
         reader.claims.clear()
         reader.ranges.clear()
@@ -785,9 +805,12 @@ def rewrite_backup_set_detailed(
         if staging is not None:
             for parts, raw in pending.items():
                 stage_bytes(staging, parts, raw)
+                rewrite_io.bytes_written += len(raw)
             pending.clear()
             if options.publish_mode == "group-readable":
                 prepare_group_readable_staging(staging)
+            for name, proof in proofs.items():
+                proof.check_copy(reader, staging, name, phase_io["kept_pack_copy"])
             staged_stats = record_inventory_stats(
                 staging, plan_uuid, allow_managed_source=False, include_objects=True
             )
@@ -802,8 +825,12 @@ def rewrite_backup_set_detailed(
                 max_unused_total=options.pack_config.max_unused_total,
                 jobs=options.jobs,
                 _planned_packs=(reader, dead_packs),
+                _proofs=proofs,
+                _io=verify_io,
             )
             assert_verified(verification)
+            for proof in proofs.values():
+                proof.blobs.clear()  # Only file versions are needed past verification.
             if staged_stats != record_inventory_stats(
                 staging, plan_uuid, allow_managed_source=False, include_objects=True
             ):
@@ -819,6 +846,7 @@ def rewrite_backup_set_detailed(
                 kept_packs=dead_packs,
                 allow_removed=stats.max_unused_total is not None,
             )
+            compare_io.bytes_read = equivalence.bytes_read
             dead_packs.clear()
             verification = _with_equivalence(
                 verification, equivalence.records_compared, equivalence.trees_compared
@@ -841,6 +869,7 @@ def rewrite_backup_set_detailed(
             allowed_removal_roots=allowed_roots,
             folders=folders,
             pack_migration=stats,
+            phase_io=phase_io,
             source_stored_bytes=source_stored_bytes,
             source_referenced_bytes=reader.referenced_bytes,
             output_stored_bytes=packed + stats.migrated_unpacked_bytes,
@@ -855,10 +884,12 @@ def rewrite_backup_set_detailed(
             ):
                 raise ArqSafetyError("Source inventory changed during rewrite")
             reader.revalidate()
-            if staged_stats != record_inventory_stats(
+            current_stats = record_inventory_stats(
                 staging, plan_uuid, allow_managed_source=False, include_objects=True
-            ):
+            )
+            if staged_stats != current_stats:
                 raise ArqSafetyError("Staged output changed before publication")
+            check_proof_versions(reader, proofs, current_stats)
             publish_staging_dir(
                 staging, output_root, group_readable=options.publish_mode == "group-readable"
             )

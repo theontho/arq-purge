@@ -146,6 +146,22 @@ eligible, have the same live ranges, and match byte for byte. `verify
 rejects **all** gaps. The normal non-strict check after Arq has resumed still
 measures rather than rejects dead bytes.
 
+During apply, the rewrite authenticates every retained data, ACL and xattr
+blob. For kept packs it reads back the staged copy, matching those raw ranges
+by SHA-256 and comparing all other bytes directly with the versioned source.
+Only matching descriptors can reuse the decoded lengths. Trees, records and
+newly packed blobs still receive full verification. Immediately before publication
+both source and staged file versions (device, inode, size, mtime and ctime) must
+still match. Proofs are not persisted: `verify` and `check-fresh` always read
+and authenticate every referenced blob.
+
+Manifest `phase_io` reports logical `bytes_read` and `bytes_written` for
+`rewrite` (including planning, records and metadata), `kept_pack_copy` (including
+staged readback and gap checks), `verification` and `equivalence`. Source bytes
+forwarded from rewrite to a kept pack count as one rewrite read and one copy
+write. Kernel copies count in both directions; hardlinks transfer no contents.
+Dry runs count actual reads, not projected writes.
+
 In the manifest, `migrated_packed_bytes` plus `output_tree_bytes` counts newly
 packed bytes. `kept_pack_bytes` includes `kept_dead_bytes`; add kept and unpacked
 bytes to new pack bytes for total object storage. Kept packs are independent

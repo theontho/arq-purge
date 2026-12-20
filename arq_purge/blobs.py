@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Container
+from collections.abc import Callable, Container, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from itertools import pairwise
+from hashlib import sha256
+from itertools import chain, pairwise
 from pathlib import Path
 from sys import intern
 from threading import Lock
@@ -27,7 +28,7 @@ from .crypto import (
 from .errors import ArqFormatError, ArqSafetyError
 from .format import compress_arq, decompress_arq, require_str
 from .model import BackupConfig, BlobLoc, CompressionType, Node
-from .report import PackMigrationReport, ProgressTracker
+from .report import PackMigrationReport, PhaseIO, ProgressTracker
 from .storage import (
     PACK_NAMESPACES,
     UNPACKED_NAMESPACES,
@@ -43,6 +44,7 @@ from .storage import (
 
 DEFAULT_JOBS = min(4, os.cpu_count() or 1)
 _MAX_PENDING = 32
+_MAX_KEPT_WRITERS = 16
 _MAX_PENDING_BYTES = 64 * 1024 * 1024
 _MAX_DEFERRED = 4096
 _MAX_DEFERRED_KEYS = 65536
@@ -202,6 +204,7 @@ class ObjectReader:
         self.ranges: dict[str, list[tuple[int, int]]] = {}
         self._fds: OrderedDict[str, int] = OrderedDict()
         self.progress: ProgressTracker | None = None
+        self.bytes_read = 0
         self._file_versions: dict[str, tuple[int, ...]] = {}
         # Explicit hardlink mode legitimately bumps the source inode's ctime and link count.
         self.relinked: set[str] = set()
@@ -286,6 +289,7 @@ class ObjectReader:
     def read(self, loc: BlobLoc) -> tuple[bytes, os.stat_result]:
         fd, info, offset, length = self._bounds(loc)
         raw = _read_range(fd, info, offset, length)
+        self.bytes_read += length
         if self.progress is not None:
             self.progress.read(length)
         return raw, info
@@ -448,6 +452,7 @@ class BlobPipeline:
         self._bytes -= pending.length
         self._deferred -= len(pending.after)
         self._deferred_keys -= sum(keys for _, keys in pending.after)
+        self.reader.bytes_read += pending.length
         if self.reader.progress is not None:
             self.reader.progress.read(pending.length)
         self.consume(key, pending.loc, raw, pending.info, decoded_size)
@@ -493,12 +498,80 @@ def _copy_pack(source: BinaryIO, target: BinaryIO, size: int) -> int:
             copied += count
     remaining = size - copied
     while remaining:
-        chunk = source.read(min(remaining, 1024 * 1024))
+        chunk = os.read(source.fileno(), min(remaining, 1024 * 1024))
         if not chunk:
             raise ArqSafetyError("Truncated source pack during copy")
         target.write(chunk)
         remaining -= len(chunk)
     return copied
+
+
+@dataclass(slots=True)
+class KeptPackProof:
+    """Run-local evidence only. Claims from planning are NOT authenticated blobs."""
+
+    source_version: tuple[int, ...]
+    blobs: list[tuple[BlobLoc, int, bytes]] = field(default_factory=list)
+    identity: tuple[int, ...] = ()
+    staged_version: tuple[int, ...] = ()
+
+    def check_copy(self, source: ObjectReader, root: Path, name: str, io: PhaseIO) -> None:
+        """Read back every staged byte. Compare trees and gaps directly, data by hash."""
+        with (
+            open_regular_file(
+                source.root / name[1:], allow_managed_source=source.allow_managed
+            ) as src,
+            open_regular_file(root / name[1:]) as dest,
+        ):
+            version = file_version(os.fstat(dest.fileno()))
+            if (
+                version[:3] != self.identity
+                or version[2] != self.source_version[2]
+                or file_version(os.fstat(src.fileno())) != self.source_version
+            ):
+                raise ArqSafetyError("Kept pack changed before comparison")
+
+            pos = 0
+
+            def compare_until(end: int, digest: bytes | None = None) -> None:
+                nonlocal pos
+                if pos == end:
+                    return
+                if not pos <= end <= version[2]:
+                    raise ArqSafetyError("Invalid kept pack range")
+                if digest is None:
+                    src.seek(pos)
+                hasher = sha256()
+                while pos < end:
+                    chunk = dest.read(min(1024 * 1024, end - pos))
+                    if not chunk:
+                        raise ArqSafetyError("Truncated staged pack")
+                    io.bytes_read += len(chunk)
+                    if digest is None:
+                        if src.read(len(chunk)) != chunk:
+                            raise ArqSafetyError("Kept pack differs from source")
+                        io.bytes_read += len(chunk)
+                    else:
+                        hasher.update(chunk)
+                    pos += len(chunk)
+                if digest is not None and hasher.digest() != digest:
+                    raise ArqSafetyError("Kept pack differs from authenticated bytes")
+
+            for loc, _, digest in self.blobs:
+                if loc.length:
+                    compare_until(loc.offset)
+                    compare_until(loc.offset + loc.length, digest)
+                elif loc.offset > version[2] or digest != sha256(b"").digest():
+                    raise ArqSafetyError("Invalid empty kept blob")
+            compare_until(version[2])
+        self.staged_version = version
+
+
+@dataclass(slots=True)
+class _KeptWriter:
+    stack: ExitStack
+    stream: BinaryIO
+    written: int = 0
 
 
 class BlobMigrator:
@@ -535,6 +608,9 @@ class BlobMigrator:
         self._migrated: dict[PhysicalKey, tuple[BlobLoc, int]] = {}
         self._written: dict[tuple[str, bool, CompressionType], BlobLoc] = {}
         self.kept: dict[str, KeptPack] = {}
+        self.proofs: dict[str, KeptPackProof] = {}
+        self.copy_io = PhaseIO()
+        self._kept_writers: dict[str, _KeptWriter] = {}
         self._kernel_bytes = 0
         self._kept_blobs = 0
         self._reused_trees: set[PhysicalKey] = set()
@@ -577,6 +653,9 @@ class BlobMigrator:
         if key[0] in self.kept:
             result = loc
             self._kept_blobs += 1
+            if self.root is not None:
+                assert raw is not None
+                self._stage_kept_blob(key[0], self.reader.claims[key], raw, decoded_size)
         elif loc.is_packed:
             writer = self._large if loc.is_large_pack else self._normal
             path, offset, length = writer.count(size) if raw is None else writer.append(raw)
@@ -679,30 +758,90 @@ class BlobMigrator:
             tree_dedup_hits=self._dedup_hits,
         )
 
+    def _open_kept(self, name: str) -> _KeptWriter:
+        assert self.root is not None
+        parts = validate_storage_rel_path(name, self.reader.plan, namespaces=PACK_NAMESPACES)
+        directory = staged_directory(self.root, parts[:-1])
+        stack = ExitStack()
+        writer = _KeptWriter(stack, stack.enter_context(atomic_writer(directory / parts[-1])))
+        self._kept_writers[name] = writer
+        return writer
+
+    def _stage_kept_blob(self, name: str, loc: BlobLoc, raw: bytes, size: int) -> None:
+        # The ordered consumer already has the authenticated ciphertext. Write it
+        # at its original offset rather than reading the source a second time.
+        proof = self.proofs.get(name)
+        if proof is None:
+            proof = self.proofs[name] = KeptPackProof(self.reader.pack_version(name))
+            # Bound open temporary files when traversal interleaves many packs.
+            # Overflow packs use the ordinary whole-file copy at finalize.
+            if len(self._kept_writers) < _MAX_KEPT_WRITERS:
+                self._open_kept(name)
+        proof.blobs.append((loc, size, sha256(raw).digest()))
+        writer = self._kept_writers.get(name)
+        if writer is not None:
+            if writer.stream.tell() != loc.offset:
+                writer.stream.seek(loc.offset)
+            writer.stream.write(raw)
+            writer.written += len(raw)
+            pack = self.kept[name]
+            if writer.written == pack.size - pack.dead:
+                self._finish_kept(name, pack, proof)
+
+    def _finish_kept(self, name: str, pack: KeptPack, proof: KeptPackProof) -> None:
+        proof.blobs.sort(key=lambda entry: entry[0].offset)
+        writer = self._kept_writers.get(name)
+        # Fill only the complement of already-written ranges, including gaps,
+        # removed bytes and trees. A deferred pack has no written ranges.
+        ranges: Iterator[tuple[int, int]] = (
+            (loc.offset, loc.offset + loc.length) for loc, _, _ in proof.blobs if loc.length
+        )
+        if writer is None:
+            writer = self._open_kept(name)
+            ranges = iter(())
+        dest = writer.stream
+        with open_regular_file(
+            self.reader.root / name[1:], allow_managed_source=self.reader.allow_managed
+        ) as src:
+            if (
+                file_version(os.fstat(src.fileno())) != proof.source_version
+                or proof.source_version[2] != pack.size
+            ):
+                raise ArqSafetyError("Source object changed before copy")
+            pos = 0
+            for start, end in chain(ranges, [(pack.size, pack.size)]):
+                if start < pos:
+                    raise ArqSafetyError("Overlapping kept pack ranges")
+                if start > pos:
+                    os.lseek(src.fileno(), pos, os.SEEK_SET)
+                    dest.seek(pos)
+                    dest.flush()
+                    self._kernel_bytes += _copy_pack(src, dest, start - pos)
+                    self.copy_io.bytes_read += start - pos
+                pos = end
+            dest.flush()
+            proof.identity = file_version(os.fstat(dest.fileno()))[:3]
+            if proof.identity[2] != pack.size:
+                raise ArqSafetyError("Invalid copied pack size")
+        writer.stack.close()
+        del self._kept_writers[name]
+        self.copy_io.bytes_written += pack.size
+
     def finalize(self) -> None:
         self.reader.validate_ranges()
         for writer in (self._normal, self._large, self._trees):
             writer.finalize()
         if self.root is not None:
             for name, pack in self.kept.items():
-                parts = validate_storage_rel_path(
-                    name, self.reader.plan, namespaces=PACK_NAMESPACES
-                )
-                directory = staged_directory(self.root, parts[:-1])
-                with (
-                    open_regular_file(
-                        self.reader.root.joinpath(*parts),
-                        allow_managed_source=self.reader.allow_managed,
-                    ) as src,
-                    atomic_writer(directory / parts[-1]) as dest,
-                ):
-                    if file_version(os.fstat(src.fileno())) != self.reader.pack_version(name):
-                        raise ArqSafetyError("Source object changed before copy")
-                    self._kernel_bytes += _copy_pack(src, dest, pack.size)
-                    dest.flush()
-                    if os.fstat(dest.fileno()).st_size != pack.size:
-                        raise ArqSafetyError("Invalid copied pack size")
+                proof = self.proofs.get(name)
+                if proof is None:
+                    proof = self.proofs[name] = KeptPackProof(self.reader.pack_version(name))
+                if not proof.identity:
+                    self._finish_kept(name, pack, proof)
 
     def abort(self) -> None:
         for writer in (self._normal, self._large, self._trees):
             writer.abort()
+        failure = ArqSafetyError("Aborting kept pack copy")
+        for kept in self._kept_writers.values():
+            kept.stack.__exit__(type(failure), failure, None)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 from typing import Literal, TypeAlias
 
@@ -387,6 +387,21 @@ def _require_mode(value: JsonValue) -> PurgeMode:
     raise ArqFormatError(f"Unsupported manifest mode: {mode}")
 
 
+@dataclass(slots=True)
+class PhaseIO:
+    """Logical file-content transfers, independent of OS caching or cloning."""
+
+    bytes_read: int = 0
+    bytes_written: int = 0
+
+    def to_json_object(self) -> JsonObject:
+        return {"bytes_read": self.bytes_read, "bytes_written": self.bytes_written}
+
+    @classmethod
+    def from_json_object(cls, obj: JsonObject) -> PhaseIO:
+        return cls(require_uint(obj.get("bytes_read")), require_uint(obj.get("bytes_written")))
+
+
 @dataclass(frozen=True, slots=True)
 class PurgeManifest:
     tool_version: str
@@ -406,6 +421,7 @@ class PurgeManifest:
     allow_protected_removal_patterns: tuple[str, ...] = ()
     bypassed_protected_paths: tuple[str, ...] = ()
     allowed_removal_roots: tuple[str, ...] = ()
+    phase_io: dict[str, PhaseIO] = field(default_factory=dict)
 
     def to_json_object(self) -> JsonObject:
         folders_json: list[JsonValue] = [folder.to_json_object() for folder in self.folders]
@@ -419,6 +435,7 @@ class PurgeManifest:
             "allowed_removal_roots": list(self.allowed_removal_roots),
             "folders": folders_json,
             "mode": self.mode,
+            "phase_io": {name: stats.to_json_object() for name, stats in self.phase_io.items()},
             "pack_migration": self.pack_migration.to_json_object(),
             "plan_uuid": self.plan_uuid,
             "rule_hits": rule_hits_json,
@@ -458,6 +475,10 @@ class PurgeManifest:
         )
         return cls(
             tool_version=require_str(_require_field(obj, "tool_version"), "tool_version"),
+            phase_io={
+                name: PhaseIO.from_json_object(require_object(value))
+                for name, value in require_object(obj.get("phase_io", {})).items()
+            },
             mode=_require_mode(_require_field(obj, "mode")),
             plan_uuid=require_str(_require_field(obj, "plan_uuid"), "plan_uuid"),
             config_fingerprint=require_str(
