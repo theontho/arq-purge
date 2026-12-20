@@ -76,20 +76,59 @@ These runs used the storage host (8 cores, HDD-backed ZFS) with a 4-core lease. 
 - The apply also rewrites everything when no packs are kept.
 - restic's 57 s purge reads and writes only the packs it re-packs.
 
-## Planned: comparison with other incremental backup tools
+## Comparison with other incremental backup tools
 
-Same datasets and generations. Same storage host over SFTP, with Google Drive through rclone where a tool supports it.
+The original #1 `dev` backup timings are historical Wi-Fi results (inferred;
+#1 did not record the route). They are superseded as a comparison baseline by
+the wired procedure below. See [the transport diagnostic](first-backup.md)
+for the original numbers and the controlled subset trials.
+
+The tools back up the same datasets and generations to the same storage host.
+Restic, Rustic and Kopia use SFTP; Borg uses its native protocol over SSH.
+Restic and Rustic keep their SFTP defaults. Kopia uses `zstd-fastest`.
 
 Set `BENCH_HOST` to the storage SSH host and `BENCH_REMOTE_BASE` to the absolute
 remote benchmark directory before running `bench/run_dataset.sh` or `bench/bench.py`.
-For a prepared dataset, `python3 bench/bench.py TOOL DATASET` runs all three backups,
-purge, and check. Add `--purge-only` to run just purge and check on an existing
-repository, using the prepared rules without changing the source tree. Run only one
-benchmark at a time; rows are appended to `bench/results.jsonl`.
+For wired timings, also set `BENCH_WIRED_INTERFACE` to the wired interface and
+run under a local `agent-coord` lease. Each timed command takes a storage-host
+lease with the `bench` lock and checks the route once the remote lease is ready.
+For a prepared dataset, run `python3 bench/bench.py TOOL DATASET --backup-only`
+on a fresh repository, then use `--purge-only` to purge and check it without
+changing the source tree. Run only one benchmark at a time; rows are appended
+to `bench/results.jsonl`.
 
-- **Tools:** restic, rustic, borg and kopia.
-- **Measured per tool:**
-  - initial and incremental backup: time, peak RSS, stored size;
-  - retroactive removal with the same rules: `restic rewrite` + `prune`, `borg recreate` + `compact`, `kopia snapshot fix remove-files` + maintenance;
-  - repository check;
-  - restore of every generation, verified against the ground-truth manifests.
+The purge phase times rewrite and space reclamation together. The check is
+each tool's repository or snapshot check; fidelity compares the purged snapshot
+listings to the expected Arq path set, not to full content restores.
+
+### `dev`: wired re-run (#4)
+
+Three generations, each about 361 GB logical before purge. The Mac and NAS each
+had a 4-core, 4 GiB lease with two cores kept free; the NAS held the `bench` lock.
+Each timing cell is elapsed seconds / peak RSS in MB. Repository sizes are decimal GB.
+
+| Tool | Gen 1 | Gen 2 | Gen 3 | Purge | Check | Repo before → after |
+|---|---:|---:|---:|---:|---:|---:|
+| restic 0.20.0 | 618.9 / 350 | 35.8 / 235 | 34.3 / 221 | 50.2 / 216 | 2.4 / 155 | 27.24 → 25.26 |
+| rustic 0.12.0 | 559.2 / 1,181 | 36.2 / 362 | 32.8 / 362 | 32.4 / 137 | 5.7 / 137 | 27.82 → 25.12 |
+| Borg 1.4.5 | 1,561.9 / 596 | 67.5 / 392 | 56.4 / 349 | 121.3 / 193 | 78.4 / 137 | 30.90 → 26.73 |
+| Kopia 0.23.1 | 599.4 / 1,370 | 12.0 / 369 | 9.3 / 204 | 16.7 / 539 | 4.1 / 253 | 26.49 → 26.47 |
+
+All four checks exited zero. Fidelity exactly reproduced [the #2
+report](fidelity-dev.md), including Kopia's filename-only limitations. The first
+snapshots were faster than in #1 for all four tools; the route, load and Kopia
+compression differed, so the change cannot be attributed to Ethernet alone.
+
+### `home`: source preparation (#4)
+
+The APFS clone copied the source tree, but macOS refused to copy extended
+attributes on one directory. The directory's mode and child count matched;
+there was no reported file-copy error.
+
+No `home` backup timings are available yet. The driver stopped when the wired
+route disappeared during the first extraction. The NAS-local extractor also
+hit sustained memory throttling in its 10 GiB lease and was stopped. After
+Ethernet was restored, the compact extractor was retried with an 8 GiB NAS
+lease. It reached 7.4 GiB RSS and was blocked in cgroup memory-high throttling,
+so the retry was stopped without a generation plan. No home backups ran over
+Wi-Fi.

@@ -18,7 +18,7 @@ place. Every mismatch is one of:
 Writes counts and rule names to bench/fidelity-DATASET.md and prints example paths.
 Set BENCH_HOST and BENCH_REMOTE_BASE as for bench.py.
 
-usage: verify_purge.py DATASET [--skip-list]
+usage: verify_purge.py DATASET [--skip-list] [--output FILE]
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -237,13 +238,17 @@ test ! -e {out}/failed
 
 
 def list_remote(host: str, remote_dataset: str, local: Path) -> None:
-    lease = [
-        f"{REMOTE_BIN}/agent-coord", "run", "--label", "bench fidelity list", "--cores", "1",
-        "--mem", "2G", "--exclusive-lock", "bench", "--expect", "30m",
-        "--", "bash", "-c", remote_script(remote_dataset),
-    ]
-    keepalive = ["-o", "ServerAliveInterval=60", "-o", "ServerAliveCountMax=10"]
-    subprocess.run(["ssh", *keepalive, host, shlex.join(lease)], check=True)
+    command = ["bash", "-c", remote_script(remote_dataset)]
+    if os.environ.get("BENCH_WIRED_INTERFACE"):
+        subprocess.run([sys.executable, str(REPO_ROOT / "bench/run_step.py"), "--remote",
+                        "bench fidelity list", *command], check=True)
+    else:
+        lease = [
+            f"{REMOTE_BIN}/agent-coord", "run", "--label", "bench fidelity list", "--cores", "1",
+            "--mem", "2G", "--exclusive-lock", "bench", "--expect", "30m", "--", *command,
+        ]
+        keepalive = ["-o", "ServerAliveInterval=60", "-o", "ServerAliveCountMax=10"]
+        subprocess.run(["ssh", *keepalive, host, shlex.join(lease)], check=True)
     local.mkdir(parents=True, exist_ok=True)
     subprocess.run(["scp", "-q", "-r", f"{host}:{REMOTE_OUT}/.", str(local)], check=True)
     subprocess.run(["ssh", host, f"rm -rf {REMOTE_OUT}"], check=True)
@@ -354,6 +359,7 @@ def main() -> int:
     parser.add_argument("dataset")
     parser.add_argument("--skip-list", action="store_true",
                         help="reuse listings already copied to BENCH_BASE/DATASET/fidelity")
+    parser.add_argument("--output", type=Path, help="write the report outside the checkout")
     args = parser.parse_args()
     dataset = args.dataset
     if not dataset or Path(dataset).name != dataset or dataset in (".", ".."):
@@ -387,9 +393,9 @@ def main() -> int:
             for (category, reason), paths in sorted(mm.examples.items()):
                 print(f"    {category} [{reason}] x{mm.reasons[category, reason]:,}: "
                       + "; ".join(paths[:3]))
-    out = REPO_ROOT / f"bench/fidelity-{dataset}.md"
+    out = args.output or REPO_ROOT / f"bench/fidelity-{dataset}.md"
     out.write_text(markdown(dataset, results, expected))
-    print(f"wrote {out.relative_to(REPO_ROOT)}")
+    print(f"wrote {out}")
     return 0
 
 
